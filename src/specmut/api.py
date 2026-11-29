@@ -26,9 +26,11 @@ class RunJobRequest(BaseModel):
     spec_source: str = Field(..., description="URL or local path to openapi.json")
     target_paths: list[str] = Field(..., min_length=1, description="Target Python files/folders")
     app_import: str = Field(default="demo_app.main:app", description="ASGI target import path")
+    run_cmd: str | None = Field(default=None, description="Optional custom server launch command")
     project_root: str = Field(default=".", description="Target project root directory")
     min_score: float = Field(default=80.0, ge=0.0, le=100.0)
     timeout_seconds: int = Field(default=10, ge=1, le=120)
+    workers: int = Field(default=4, ge=1, le=16)
     mock_llm: bool = Field(default=False)
     mock_mode: Literal["full", "naive"] = Field(default="full")
     max_mutants: int | None = Field(default=None, ge=1)
@@ -75,6 +77,8 @@ def _execute_pipeline(job_id: str, req: RunJobRequest) -> None:
             app_import=req.app_import,
             test_file=gen_result.output_path,
             timeout_seconds=req.timeout_seconds,
+            workers=req.workers,
+            run_cmd=req.run_cmd,
         )
         summary = runner.run_campaign(mutants)
         report = MutationReport.from_run(

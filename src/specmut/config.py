@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     llm_max_retries: int = 2
     http_timeout: float = 15.0
     mutation_timeout: int = 10
+    default_workers: int = 4
     default_output_dir: Path = Path("generated_tests")
     default_reports_dir: Path = Path("reports")
 

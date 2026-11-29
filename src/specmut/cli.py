@@ -86,6 +86,10 @@ def mutate_cmd(
         str,
         typer.Option("--app", help="ASGI app import string (e.g. demo_app.main:app)"),
     ] = "demo_app.main:app",
+    run_cmd: Annotated[
+        str | None,
+        typer.Option("--run-cmd", help="Custom server launch command using {port}"),
+    ] = None,
     project_root: Annotated[
         Path,
         typer.Option("--project-root", help="Root directory of the target project"),
@@ -98,6 +102,10 @@ def mutate_cmd(
         int,
         typer.Option("--timeout", help="Timeout in seconds per mutant test run"),
     ] = 10,
+    workers: Annotated[
+        int,
+        typer.Option("--workers", "-w", help="Number of parallel sandbox workers"),
+    ] = 4,
     report_dir: Annotated[
         Path,
         typer.Option("--report-dir", help="Directory for JSON and Markdown reports"),
@@ -119,6 +127,8 @@ def mutate_cmd(
         app_import=app_import,
         test_file=tests,
         timeout_seconds=timeout,
+        workers=workers,
+        run_cmd=run_cmd,
     )
 
     with Progress(
@@ -128,7 +138,7 @@ def mutate_cmd(
         TextColumn("{task.completed}/{task.total}"),
         console=console,
     ) as progress:
-        task = progress.add_task("Running AST mutants...", total=len(mutants))
+        task = progress.add_task(f"Running AST mutants ({workers} workers)...", total=len(mutants))
         summary = runner.run_campaign(
             mutants,
             on_progress=lambda _: progress.advance(task, 1),
@@ -161,6 +171,10 @@ def run_pipeline_cmd(
         str,
         typer.Option("--app", help="ASGI app import string (e.g. demo_app.main:app)"),
     ] = "demo_app.main:app",
+    run_cmd: Annotated[
+        str | None,
+        typer.Option("--run-cmd", help="Custom server launch command using {port}"),
+    ] = None,
     project_root: Annotated[
         Path,
         typer.Option("--project-root", help="Root directory of the target project"),
@@ -181,6 +195,10 @@ def run_pipeline_cmd(
         int,
         typer.Option("--timeout", help="Timeout in seconds per mutant test run"),
     ] = 10,
+    workers: Annotated[
+        int,
+        typer.Option("--workers", "-w", help="Number of parallel sandbox workers"),
+    ] = 4,
     mock_llm: Annotated[
         bool,
         typer.Option("--mock-llm", help="Use deterministic offline mock LLM"),
@@ -217,6 +235,8 @@ def run_pipeline_cmd(
         app_import=app_import,
         test_file=gen_res.output_path,
         timeout_seconds=timeout,
+        workers=workers,
+        run_cmd=run_cmd,
     )
 
     with Progress(
@@ -227,7 +247,8 @@ def run_pipeline_cmd(
         console=console,
     ) as progress:
         task = progress.add_task(
-            "Step 2/2: Validating tests against AST mutants...", total=len(mutants)
+            f"Step 2/2: Validating tests ({workers} workers)...",
+            total=len(mutants),
         )
         summary = runner.run_campaign(
             mutants,

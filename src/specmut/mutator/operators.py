@@ -13,6 +13,8 @@ MUTABLE_STATUS_ATTRS = {
 
 MUTABLE_STATUS_CODES = {201, 400, 401, 403, 404, 409, 422}
 
+LOGGER_NAMES = {"logger", "logging", "log"}
+
 COMPARISON_SWAPS: dict[type[ast.cmpop], tuple[type[ast.cmpop], str]] = {
     ast.GtE: (ast.Gt, ">= -> >"),
     ast.Gt: (ast.GtE, "> -> >="),
@@ -33,10 +35,28 @@ class MutationSite:
     node_index: int
 
 
+def _collect_logger_node_ids(tree: ast.Module) -> set[int]:
+    ignored: set[int] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in LOGGER_NAMES
+        ):
+            for child in ast.walk(node):
+                ignored.add(id(child))
+    return ignored
+
+
 def discover_mutation_sites(tree: ast.Module) -> list[MutationSite]:
     sites: list[MutationSite] = []
+    ignored_ids = _collect_logger_node_ids(tree)
 
     for idx, node in enumerate(ast.walk(tree)):
+        if id(node) in ignored_ids:
+            continue
+
         lineno = getattr(node, "lineno", 0)
 
         # 1. FastAPI status.HTTP_4XX / HTTP_201_CREATED -> HTTP_200_OK
@@ -115,7 +135,19 @@ def discover_mutation_sites(tree: ast.Module) -> list[MutationSite]:
                 )
             )
 
-        # 6. Arithmetic operators: `+` <-> `-`
+        # 6. Unary negation: `not x` -> `x`
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            operand_src = ast.unparse(node.operand)
+            sites.append(
+                MutationSite(
+                    operator="unary_not",
+                    description=f"Remove 'not' negation in (not {operand_src})",
+                    lineno=lineno,
+                    node_index=idx,
+                )
+            )
+
+        # 7. Arithmetic operators: `+` <-> `-`
         elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)):
             label = "+ -> -" if isinstance(node.op, ast.Add) else "- -> +"
             sites.append(
@@ -126,6 +158,37 @@ def discover_mutation_sites(tree: ast.Module) -> list[MutationSite]:
                     node_index=idx,
                 )
             )
+
+        # 8. Return value mutations: bool flips and non-empty container emptying
+        elif isinstance(node, ast.Return) and node.value is not None:
+            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, bool):
+                flipped = not node.value.value
+                sites.append(
+                    MutationSite(
+                        operator="return_value",
+                        description=f"Flip return {node.value.value} -> {flipped}",
+                        lineno=lineno,
+                        node_index=idx,
+                    )
+                )
+            elif isinstance(node.value, ast.List) and len(node.value.elts) > 0:
+                sites.append(
+                    MutationSite(
+                        operator="return_value",
+                        description="Replace returned list with empty list []",
+                        lineno=lineno,
+                        node_index=idx,
+                    )
+                )
+            elif isinstance(node.value, ast.Dict) and len(node.value.keys) > 0:
+                sites.append(
+                    MutationSite(
+                        operator="return_value",
+                        description="Replace returned dict with empty dict {}",
+                        lineno=lineno,
+                        node_index=idx,
+                    )
+                )
 
     return sites
 
@@ -151,7 +214,29 @@ def apply_mutation_site(tree: ast.Module, site: MutationSite) -> None:
     elif site.operator == "bool_logic" and isinstance(target, ast.BoolOp):
         target.op = ast.Or() if isinstance(target.op, ast.And) else ast.And()
 
+    elif site.operator == "unary_not" and isinstance(target, ast.UnaryOp):
+        parent_map: dict[ast.AST, ast.AST] = {}
+        for parent in ast.walk(tree):
+            for child in ast.iter_child_nodes(parent):
+                parent_map[child] = parent
+        parent_node = parent_map.get(target)
+        if parent_node is not None:
+            for field, value in ast.iter_fields(parent_node):
+                if value is target:
+                    setattr(parent_node, field, target.operand)
+                elif isinstance(value, list) and target in value:
+                    idx_in_list = value.index(target)
+                    value[idx_in_list] = target.operand
+
     elif site.operator == "arithmetic" and isinstance(target, ast.BinOp):
         target.op = ast.Sub() if isinstance(target.op, ast.Add) else ast.Add()
+
+    elif site.operator == "return_value" and isinstance(target, ast.Return):
+        if isinstance(target.value, ast.Constant) and isinstance(target.value.value, bool):
+            target.value = ast.Constant(value=not target.value.value)
+        elif isinstance(target.value, ast.List):
+            target.value = ast.List(elts=[], ctx=ast.Load())
+        elif isinstance(target.value, ast.Dict):
+            target.value = ast.Dict(keys=[], values=[])
 
     ast.fix_missing_locations(tree)

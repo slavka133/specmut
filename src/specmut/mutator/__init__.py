@@ -1,5 +1,6 @@
 from specmut.mutator.engine import MutantSpec, MutationEngine
 from specmut.mutator.runner import (
+    BaselineFailure,
     MutantExecutionResult,
     MutantStatus,
     MutationRunner,
@@ -7,6 +8,7 @@ from specmut.mutator.runner import (
 )
 
 __all__ = [
+    "BaselineFailure",
     "MutantExecutionResult",
     "MutantSpec",
     "MutantStatus",

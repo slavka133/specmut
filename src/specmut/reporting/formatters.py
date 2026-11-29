@@ -26,6 +26,14 @@ def render_console_report(report: MutationReport, console: Console | None = None
     )
     out.print(Panel(header_text, title="SpecMut Mutation Validation Report", expand=False))
 
+    if summary.baseline_failures:
+        out.print(
+            f"\n[bold yellow]Real Bugs Found in Target Code ({len(summary.baseline_failures)}) "
+            f"— excluded from mutation baseline:[/bold yellow]"
+        )
+        for bug in summary.baseline_failures:
+            out.print(f"  • [cyan]{bug.test_name}[/cyan]: {bug.message}")
+
     metrics = Table(show_header=True, header_style="bold magenta")
     metrics.add_column("Total Mutants", justify="right")
     metrics.add_column("Killed", justify="right", style="green")
@@ -43,6 +51,27 @@ def render_console_report(report: MutationReport, console: Console | None = None
         f"{summary.mutation_score:.2f}%",
     )
     out.print(metrics)
+
+    if report.operator_breakdown:
+        op_table = Table(
+            title="Breakdown by AST Operator",
+            show_header=True,
+            header_style="bold blue",
+        )
+        op_table.add_column("Operator")
+        op_table.add_column("Total", justify="right")
+        op_table.add_column("Killed", justify="right", style="green")
+        op_table.add_column("Survived", justify="right", style="red")
+        op_table.add_column("Score", justify="right", style="cyan")
+        for op in report.operator_breakdown:
+            op_table.add_row(
+                op.operator,
+                str(op.total),
+                str(op.killed),
+                str(op.survived),
+                f"{op.score:.1f}%",
+            )
+        out.print(op_table)
 
     survived = report.survived_mutants()
     if survived:
@@ -74,18 +103,44 @@ def format_markdown_report(report: MutationReport) -> str:
         f"- **Baseline Run:** {baseline_label}",
         f"- **Quality Gate (>={report.min_score_threshold:.1f}%):** **{gate_label}**",
         "",
-        "## Summary",
-        "",
-        "| Metric | Value |",
-        "| :--- | ---: |",
-        f"| Total Mutants | {s.total_mutants} |",
-        f"| Killed | {s.killed} |",
-        f"| Survived | {s.survived} |",
-        f"| Timeout | {s.timeout} |",
-        f"| Errors | {s.errors} |",
-        f"| **Mutation Score** | **{s.mutation_score:.2f}%** |",
-        "",
     ]
+
+    if s.baseline_failures:
+        lines.extend(["## Real Bugs Discovered on Baseline", ""])
+        for bug in s.baseline_failures:
+            lines.append(f"- **`{bug.test_name}`**: {bug.message}")
+        lines.append("")
+
+    lines.extend(
+        [
+            "## Summary",
+            "",
+            "| Metric | Value |",
+            "| :--- | ---: |",
+            f"| Total Mutants | {s.total_mutants} |",
+            f"| Killed | {s.killed} |",
+            f"| Survived | {s.survived} |",
+            f"| Timeout | {s.timeout} |",
+            f"| Errors | {s.errors} |",
+            f"| **Mutation Score** | **{s.mutation_score:.2f}%** |",
+            "",
+        ]
+    )
+
+    if report.operator_breakdown:
+        lines.extend(
+            [
+                "## Operator Breakdown",
+                "",
+                "| Operator | Total | Killed | Survived | Score |",
+                "| :--- | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for op in report.operator_breakdown:
+            lines.append(
+                f"| `{op.operator}` | {op.total} | {op.killed} | {op.survived} | {op.score:.1f}% |"
+            )
+        lines.append("")
 
     survived = report.survived_mutants()
     if survived:
