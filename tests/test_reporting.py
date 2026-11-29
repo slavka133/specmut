@@ -99,8 +99,19 @@ def test_cli_generate_command(tmp_path: Path) -> None:
     assert "Generated 9 test functions" in result.stdout
 
 
-def test_api_health_and_sync_job(tmp_path: Path) -> None:
+def test_web_dashboard_and_api_job_flow() -> None:
     client = TestClient(api_app)
+
+    home_resp = client.get("/")
+    assert home_resp.status_code == 200
+    assert "SpecMut" in home_resp.text
+
+    css_resp = client.get("/static/styles.css")
+    assert css_resp.status_code == 200
+
+    js_resp = client.get("/static/app.js")
+    assert js_resp.status_code == 200
+
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
     assert health_resp.json()["status"] == "ok"
@@ -122,3 +133,5 @@ def test_api_health_and_sync_job(tmp_path: Path) -> None:
     body = job_resp.json()
     assert body["status"] == "completed"
     assert body["report"]["summary"]["total_mutants"] == 2
+    assert body["generated_code"] is not None
+    assert body["markdown_report"] is not None

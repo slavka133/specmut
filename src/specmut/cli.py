@@ -10,6 +10,7 @@ from specmut.config import Settings, get_settings
 from specmut.generator.llm_client import LLMClient, MockLLMClient, OpenAICompatibleClient
 from specmut.generator.test_generator import TestGenerationError, TestGenerator
 from specmut.mutator.engine import MutationEngine
+from specmut.mutator.proxy_mutator import ProxyMutationEngine, ProxyMutationRunner
 from specmut.mutator.runner import MutationRunner
 from specmut.openapi.parser import OpenAPIParseError, load_openapi_spec
 from specmut.reporting.formatters import render_console_report, save_reports
@@ -261,6 +262,99 @@ def run_pipeline_cmd(
         spec_title=parsed_spec.title,
         model_used=gen_res.model_name,
         generated_tests_count=gen_res.test_count,
+        min_score_threshold=min_score,
+    )
+    render_console_report(report, console=console)
+    json_path, md_path = save_reports(report, report_dir)
+    console.print(f"\nSaved reports: [cyan]{json_path}[/cyan], [cyan]{md_path}[/cyan]")
+
+    if not report.passed_threshold:
+        raise typer.Exit(code=1)
+
+
+@app.command("proxy-mutate")
+def proxy_mutate_cmd(
+    spec: Annotated[
+        str,
+        typer.Option("--spec", "-s", help="Path or URL to openapi.json"),
+    ],
+    tests: Annotated[
+        Path,
+        typer.Option("--tests", help="Path to pytest suite to validate"),
+    ],
+    target_url: Annotated[
+        str | None,
+        typer.Option("--target-url", help="Base URL of an already running API (Go/Node/Java/etc.)"),
+    ] = None,
+    app_import: Annotated[
+        str,
+        typer.Option("--app", help="ASGI app import string if --target-url is not given"),
+    ] = "demo_app.main:app",
+    run_cmd: Annotated[
+        str | None,
+        typer.Option("--run-cmd", help="Custom server launch command using {port}"),
+    ] = None,
+    project_root: Annotated[
+        Path,
+        typer.Option("--project-root", help="Working directory for the target server"),
+    ] = Path("."),
+    min_score: Annotated[
+        float,
+        typer.Option("--min-score", help="Minimum required Mutation Score (0-100)"),
+    ] = 80.0,
+    timeout: Annotated[
+        int,
+        typer.Option("--timeout", help="Timeout in seconds per mutant test run"),
+    ] = 10,
+    report_dir: Annotated[
+        Path,
+        typer.Option("--report-dir", help="Directory for JSON and Markdown reports"),
+    ] = Path("reports"),
+) -> None:
+    """Run black-box HTTP-proxy fault mutation testing against any REST API."""
+    if not tests.is_file():
+        console.print(f"[bold red]Test file not found:[/bold red] {tests}")
+        raise typer.Exit(code=1)
+
+    settings = get_settings()
+    try:
+        parsed_spec = load_openapi_spec(spec, timeout=settings.http_timeout)
+    except OpenAPIParseError as exc:
+        console.print(f"[bold red]OpenAPI error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    mutants = ProxyMutationEngine().generate_mutants(parsed_spec)
+    if not mutants:
+        console.print("[yellow]No mutable endpoints discovered in OpenAPI spec.[/yellow]")
+        raise typer.Exit(code=1)
+
+    runner = ProxyMutationRunner(
+        test_file=tests,
+        target_url=target_url,
+        project_root=project_root,
+        app_import=app_import,
+        run_cmd=run_cmd,
+        timeout_seconds=timeout,
+    )
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TextColumn("{task.completed}/{task.total}"),
+        console=console,
+    ) as progress:
+        task = progress.add_task("Running HTTP-proxy fault mutants...", total=len(mutants))
+        summary = runner.run_campaign(
+            mutants,
+            on_progress=lambda _: progress.advance(task, 1),
+        )
+
+    target_label = target_url or run_cmd or app_import
+    report = MutationReport.from_run(
+        summary=summary,
+        target_app=target_label,
+        spec_title=parsed_spec.title,
         min_score_threshold=min_score,
     )
     render_console_report(report, console=console)
