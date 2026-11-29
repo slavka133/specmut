@@ -1,1 +1,36 @@
-// docker-compose.yml
+services:
+  demo-api:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.demo
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  specmut:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.specmut
+    ports:
+      - "8080:8080"
+    environment:
+      SPECMUT_LLM_BASE_URL: ${SPECMUT_LLM_BASE_URL:-http://host.docker.internal:11434/v1}
+      SPECMUT_LLM_API_KEY: ${SPECMUT_LLM_API_KEY:-ollama}
+      SPECMUT_LLM_MODEL: ${SPECMUT_LLM_MODEL:-qwen2.5-coder:7b}
+      SPECMUT_MUTATION_TIMEOUT: ${SPECMUT_MUTATION_TIMEOUT:-10}
+    volumes:
+      - ./generated_tests:/app/generated_tests
+      - ./reports:/app/reports
+    depends_on:
+      demo-api:
+        condition: service_healthy

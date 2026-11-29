@@ -1,1 +1,39 @@
-// ci.yml
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  quality-and-tests:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@v4
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Lint with Ruff
+        run: uv run ruff check src demo_app tests
+
+      - name: Type-check with Mypy
+        run: uv run mypy src
+
+      - name: Run unit and integration tests
+        run: uv run pytest tests/
+
+      - name: Verify CLI offline generation
+        run: >
+          uv run specmut generate
+          --spec tests/fixtures/sample_openapi.json
+          --mock-llm
+          --out generated_tests/ci_smoke.py
