@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from specmut import __version__
 from specmut.config import get_settings
 from specmut.generator.llm_client import LLMClient, MockLLMClient, OpenAICompatibleClient
+from specmut.generator.refiner import TestRefinementError, TestRefiner
 from specmut.generator.test_generator import TestGenerationError, TestGenerator
 from specmut.mutator.engine import MutationEngine
 from specmut.mutator.runner import MutantExecutionResult, MutationRunner
@@ -50,12 +51,32 @@ class RunJobRequest(BaseModel):
     sync: bool = Field(default=True, description="Wait for job completion in HTTP response")
 
 
+class RefineJobRequest(BaseModel):
+    mutant_ids: list[str] | None = Field(
+        default=None,
+        description="Specific survived mutant IDs to target; defaults to all survived mutants",
+    )
+    mock_llm: bool | None = Field(default=None)
+    llm_base_url: str | None = Field(default=None)
+    llm_api_key: str | None = Field(default=None)
+    llm_model: str | None = Field(default=None)
+
+
+class RefineJobResponse(BaseModel):
+    job_id: str
+    added_tests_count: int
+    total_tests_count: int
+    new_code_block: str
+    generated_code: str
+
+
 class JobRecord(BaseModel):
     job_id: str
     status: Literal["running", "completed", "failed"]
     stage: str = "Queued"
     progress_completed: int = 0
     progress_total: int = 0
+    used_mock_llm: bool = True
     error: str | None = None
     generated_code: str | None = None
     markdown_report: str | None = None
@@ -147,11 +168,14 @@ def health() -> dict[str, str]:
 
 
 @app.post(
-    "/jobs/run", response_model=JobRecord, status_code=status.HTTP_202_ACCEPTED, tags=["jobs"]
+    "/jobs/run",
+    response_model=JobRecord,
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["jobs"],
 )
 def run_job(req: RunJobRequest, background_tasks: BackgroundTasks) -> JobRecord:
     job_id = f"job_{uuid4().hex[:8]}"
-    record = JobRecord(job_id=job_id, status="running")
+    record = JobRecord(job_id=job_id, status="running", used_mock_llm=req.mock_llm)
     _JOBS[job_id] = record
 
     if req.sync:
@@ -168,6 +192,68 @@ def get_job(job_id: str) -> JobRecord:
     if record is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
     return record
+
+
+@app.post("/jobs/{job_id}/refine", response_model=RefineJobResponse, tags=["jobs"])
+def refine_job_tests(job_id: str, req: RefineJobRequest) -> RefineJobResponse:
+    record = _JOBS.get(job_id)
+    if record is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+    if record.report is None or not record.generated_code:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Job must be completed with generated tests before refinement",
+        )
+
+    survived = record.report.survived_mutants()
+    if req.mutant_ids:
+        wanted = set(req.mutant_ids)
+        survived = [m for m in survived if m.mutant_id in wanted]
+
+    if not survived:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No matching survived mutants found in this job",
+        )
+
+    settings = get_settings()
+    use_mock = record.used_mock_llm if req.mock_llm is None else req.mock_llm
+    client: LLMClient
+    if use_mock:
+        client = MockLLMClient(mode="full")
+    else:
+        client = OpenAICompatibleClient(
+            base_url=req.llm_base_url or settings.llm_base_url,
+            api_key=req.llm_api_key or settings.llm_api_key,
+            model=req.llm_model or settings.llm_model,
+            temperature=settings.llm_temperature,
+        )
+
+    try:
+        ref_result = TestRefiner(
+            client=client,
+            max_retries=settings.llm_max_retries,
+        ).refine(
+            existing_test_code=record.generated_code,
+            survived_mutants=survived,
+        )
+    except TestRefinementError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+
+    record.generated_code = ref_result.merged_code
+    persisted_test_path = settings.default_output_dir / f"test_{job_id}.py"
+    if persisted_test_path.is_file():
+        persisted_test_path.write_text(ref_result.merged_code, encoding="utf-8")
+
+    return RefineJobResponse(
+        job_id=job_id,
+        added_tests_count=ref_result.added_tests_count,
+        total_tests_count=ref_result.total_tests_count,
+        new_code_block=ref_result.new_code_block,
+        generated_code=ref_result.merged_code,
+    )
 
 
 @app.get("/jobs/{job_id}/stream", tags=["jobs"])

@@ -365,6 +365,15 @@ body {
   transform: translateY(-1px);
 }
 
+.btn-compact {
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+.btn-compact[hidden] {
+  display: none;
+}
+
 .btn-full {
   width: 100%;
   margin-top: 2px;

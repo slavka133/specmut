@@ -8,6 +8,7 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
 
 from specmut.config import Settings, get_settings
 from specmut.generator.llm_client import LLMClient, MockLLMClient, OpenAICompatibleClient
+from specmut.generator.refiner import TestRefinementError, TestRefiner
 from specmut.generator.test_generator import TestGenerationError, TestGenerator
 from specmut.mutator.engine import MutationEngine
 from specmut.mutator.proxy_mutator import ProxyMutationEngine, ProxyMutationRunner
@@ -363,6 +364,68 @@ def proxy_mutate_cmd(
 
     if not report.passed_threshold:
         raise typer.Exit(code=1)
+
+
+@app.command("refine")
+def refine_cmd(
+    report: Annotated[
+        Path,
+        typer.Option("--report", "-r", help="Path to report.json from a previous mutation run"),
+    ] = Path("reports/report.json"),
+    tests: Annotated[
+        Path,
+        typer.Option("--tests", help="Path to existing pytest suite to append tests to"),
+    ] = Path("generated_tests/test_api_generated.py"),
+    spec: Annotated[
+        str | None,
+        typer.Option("--spec", "-s", help="Optional path or URL to openapi.json"),
+    ] = None,
+    mutant_id: Annotated[
+        list[str] | None,
+        typer.Option("--mutant-id", "-m", help="Specific survived mutant ID(s) to target"),
+    ] = None,
+    mock_llm: Annotated[
+        bool,
+        typer.Option("--mock-llm", help="Use deterministic offline mock LLM"),
+    ] = False,
+) -> None:
+    """Generate targeted pytest cases to kill survived mutants from a report."""
+    if not report.is_file():
+        console.print(f"[bold red]Report file not found:[/bold red] {report}")
+        raise typer.Exit(code=1)
+
+    parsed_report = MutationReport.model_validate_json(report.read_text(encoding="utf-8"))
+    survived = parsed_report.survived_mutants()
+    if mutant_id:
+        wanted = set(mutant_id)
+        survived = [m for m in survived if m.mutant_id in wanted]
+
+    if not survived:
+        console.print("[green]No matching survived mutants to refine.[/green]")
+        return
+
+    settings = get_settings()
+    parsed_spec = None
+    if spec:
+        try:
+            parsed_spec = load_openapi_spec(spec, timeout=settings.http_timeout)
+        except OpenAPIParseError as exc:
+            console.print(f"[bold red]OpenAPI error:[/bold red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+    client = _resolve_llm_client(settings, mock_llm=mock_llm, mock_mode="full")
+    refiner = TestRefiner(client=client, max_retries=settings.llm_max_retries)
+
+    try:
+        res = refiner.refine_file(test_file=tests, survived_mutants=survived, spec=parsed_spec)
+    except TestRefinementError as exc:
+        console.print(f"[bold red]Refinement error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[green]Appended {res.added_tests_count} targeted test(s)[/green] "
+        f"(total: {res.total_tests_count}) -> [bold]{res.output_path}[/bold]"
+    )
 
 
 @app.command("serve")

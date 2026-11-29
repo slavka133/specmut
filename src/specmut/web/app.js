@@ -57,7 +57,10 @@
       feedEmpty: "Мутанты ещё не запускались. Нажмите «Запустить проверку» на левой панели.",
       modalTitle: "Сгенерированный набор pytest",
       btnCopyCode: "Скопировать код",
+      btnRefineAll: "Закрыть все пробелы",
+      btnRefineOne: "Дописать тест",
       toastCodeCopied: "Код тестов скопирован в буфер обмена",
+      toastRefined: "Тесты дополнены — добавлено проверок:",
       toastMdCopied: "Markdown-отчёт скопирован в буфер обмена",
       toastJobFailed: "Ошибка выполнения пайплайна",
       errSpecRequired: "Укажите URL или путь к openapi.json",
@@ -121,7 +124,10 @@
       feedEmpty: "No mutants evaluated yet. Click Run Validation on the left panel.",
       modalTitle: "Generated Pytest Suite",
       btnCopyCode: "Copy Code",
+      btnRefineAll: "Cover All Gaps",
+      btnRefineOne: "Add Test",
       toastCodeCopied: "Generated pytest code copied to clipboard",
+      toastRefined: "Suite updated — tests added:",
       toastMdCopied: "Markdown report copied to clipboard",
       toastJobFailed: "Pipeline execution failed",
       errSpecRequired: "OpenAPI spec URL or file path is required",
@@ -568,13 +574,26 @@
                 ${escapeHtml(m.relative_file)}:${m.lineno}
               </span>
             </div>
-            <span class="mutant-loc mono">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <circle cx="12" cy="12" r="10" />
-                <polyline points="12 6 12 12 16 14" />
-              </svg>
-              ${m.duration_sec.toFixed(2)}s
-            </span>
+            <div class="mutant-meta">
+              ${
+                m.status === "survived" && state.currentJob
+                  ? `<button type="button" class="btn btn-secondary btn-compact" data-refine-id="${escapeHtml(m.mutant_id)}">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                        <line x1="12" y1="5" x2="12" y2="19" />
+                        <line x1="5" y1="12" x2="19" y2="12" />
+                      </svg>
+                      <span>${escapeHtml(t("btnRefineOne"))}</span>
+                    </button>`
+                  : ""
+              }
+              <span class="mutant-loc mono">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="12" cy="12" r="10" />
+                  <polyline points="12 6 12 12 16 14" />
+                </svg>
+                ${m.duration_sec.toFixed(2)}s
+              </span>
+            </div>
           </div>
           <div class="mutant-desc">${escapeHtml(m.description)}</div>
           <pre class="diff-block mono">${renderDiffHtml(m.diff)}</pre>
@@ -654,6 +673,8 @@
 
     $("viewTestsBtn").disabled = !job.generated_code;
     $("copyMarkdownBtn").disabled = !job.markdown_report;
+    const hasSurvived = (s.results || []).some((m) => m.status === "survived");
+    $("refineAllBtn").hidden = !hasSurvived;
   }
 
   function validateForm() {
@@ -857,6 +878,54 @@
       if (!state.currentJob?.markdown_report) return;
       await navigator.clipboard.writeText(state.currentJob.markdown_report);
       showToast(t("toastMdCopied"));
+    });
+
+    async function requestRefinement(mutantIds, triggerBtn) {
+      if (!state.currentJob) return;
+      if (triggerBtn) triggerBtn.disabled = true;
+      const isLiveLlm = state.engineMode === "live_llm";
+
+      try {
+        const resp = await fetch(`/jobs/${state.currentJob.job_id}/refine`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mutant_ids: mutantIds,
+            mock_llm: !isLiveLlm,
+            llm_base_url: isLiveLlm && $("llmBaseUrl").value.trim() ? $("llmBaseUrl").value.trim() : null,
+            llm_model: isLiveLlm && $("llmModel").value.trim() ? $("llmModel").value.trim() : null,
+            llm_api_key: isLiveLlm && $("llmApiKey").value.trim() ? $("llmApiKey").value.trim() : null,
+          }),
+        });
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        const data = await resp.json();
+        state.currentJob.generated_code = data.generated_code;
+        $("testsCountHint").textContent =
+          state.lang === "ru"
+            ? `${data.total_tests_count} тестов сгенерировано`
+            : `${data.total_tests_count} test functions generated`;
+        showToast(`${t("toastRefined")} ${data.added_tests_count}`);
+
+        $("generatedCodeBlock").textContent = data.generated_code;
+        $("modalSubtitle").textContent = `${state.currentJob.job_id}.py`;
+        $("testsModal").classList.add("open");
+      } catch (err) {
+        showToast(`${t("toastJobFailed")}: ${err.message}`);
+      } finally {
+        if (triggerBtn) triggerBtn.disabled = false;
+      }
+    }
+
+    $("refineAllBtn").addEventListener("click", (e) => {
+      requestRefinement(null, e.currentTarget);
+    });
+
+    $("mutantFeed").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-refine-id]");
+      if (!btn) return;
+      requestRefinement([btn.dataset.refineId], btn);
     });
   }
 

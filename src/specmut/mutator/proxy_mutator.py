@@ -228,9 +228,7 @@ def _create_proxy_asgi_app(upstream_base_url: str) -> Starlette:
             target_url = f"{target_url}?{request.url.query}"
 
         req_headers = {
-            k: v
-            for k, v in request.headers.items()
-            if k.lower() not in {"host", "content-length"}
+            k: v for k, v in request.headers.items() if k.lower() not in {"host", "content-length"}
         }
         req_body = await request.body()
 

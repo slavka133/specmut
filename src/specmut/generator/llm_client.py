@@ -300,12 +300,39 @@ def test_freeze_wallet_auth_and_conflict(client: httpx.Client) -> None:
 """
 
 
+REFINEMENT_PATCH_SUITE = """import httpx
+
+
+def test_refined_strict_error_and_boundary_assertions(client: httpx.Client) -> None:
+    bad_wallet = client.post("/wallets", json={"owner_id": "x"})
+    assert bad_wallet.status_code == 422
+
+    missing = client.get("/wallets/wlt_nonexistent_refinement")
+    assert missing.status_code == 404
+    assert "detail" in missing.json()
+
+    w1 = client.post("/wallets", json={"owner_id": "ref_user_1", "initial_balance": 1000.0}).json()
+    w2 = client.post("/wallets", json={"owner_id": "ref_user_2", "initial_balance": 0.0}).json()
+    trf = client.post(
+        "/transfers",
+        json={"from_wallet_id": w1["id"], "to_wallet_id": w2["id"], "amount": 999.99},
+    )
+    assert trf.status_code == 201
+    body = trf.json()
+    assert body["fee"] == 0.0
+    assert body["sender_balance"] == 0.01
+    assert body["recipient_balance"] == 999.99
+"""
+
+
 class MockLLMClient:
     def __init__(self, mode: Literal["full", "naive"] = "full") -> None:
         self.mode = mode
         self.model_name = f"mock-llm-{mode}"
 
     def generate(self, system_prompt: str, user_prompt: str) -> str:
+        if "SURVIVED MUTANTS TO KILL" in user_prompt:
+            return REFINEMENT_PATCH_SUITE
         if self.mode == "naive":
             return NAIVE_HAPPY_PATH_SUITE
         return FULL_NEGATIVE_AND_BOUNDARY_SUITE

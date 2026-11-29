@@ -1,10 +1,10 @@
-# SpecMut — LLM OpenAPI Test Generator & AST Mutation Validator
+# SpecMut — OpenAPI Test Generator & Mutation Validator
 
-**SpecMut** is a CLI tool and FastAPI microservice that generates negative and boundary API tests (`pytest` + `httpx`) from any OpenAPI 3.x specification and **proves the quality of those tests using AST-based mutation testing**.
+**SpecMut** is a CLI tool, FastAPI microservice, and real-time Web Console that generates negative and boundary API tests (`pytest` + `httpx`) from any OpenAPI 3.x specification and **proves test suite quality using AST and HTTP-Proxy mutation testing**.
 
-> **The Problem:** AI coding assistants generate thousands of lines of backend code and tests in seconds, yet LLM-written tests overwhelmingly cover only the "happy path" (`HTTP 200/201`). Validation gaps, off-by-one boundaries, and missing authorization checks slip into production with 100% test pass rates.
+> **The Problem:** AI coding assistants generate backend endpoints and tests in seconds, yet LLM-written tests overwhelmingly cover only the "happy path" (`HTTP 200/201`). Validation gaps, off-by-one boundaries, and missing authorization checks slip into production with 100% test pass rates.
 >
-> **The Solution:** SpecMut generates adversarial test suites from `openapi.json`, then systematically injects faults into your Python endpoints (`status_code` swaps, guard removals, boundary shifts) inside isolated sandboxes to compute a real **Mutation Score**.
+> **The Solution:** SpecMut generates adversarial test suites from `openapi.json`, injects systematic faults into Python source ASTs or live HTTP traffic, isolates real baseline bugs from mutation runs, and closes remaining coverage gaps via mutation-guided test refinement.
 
 ---
 
@@ -13,44 +13,36 @@
 ```mermaid
 flowchart LR
     A[openapi.json<br/>URL or File] --> B[OpenAPI 3.x Parser<br/>$ref & Constraint Resolver]
-    B --> C[LLM Test Generator<br/>OpenAI-compatible / Ollama / Mock]
-    C --> D[AST Sanitizer & Retry Loop<br/>Syntax & Safety Validation]
+    B --> C[Test Generator<br/>OpenAI-compatible / Ollama / Mock]
+    C --> D[AST Sanitizer & Refiner<br/>Syntax & Safety Validation]
     D --> E[Generated Pytest Suite<br/>pytest + httpx]
 
-    F[Target Python Service<br/>FastAPI Routes & Logic] --> G[AST Mutation Engine<br/>5 Backend Fault Operators]
-    G --> H[Isolated Sandbox Runner<br/>Temp Copy + Ephemeral Uvicorn]
-    E --> H
-    H --> I[Quality Gate & Reports<br/>Rich CLI / JSON / Markdown]
+    F[Target Python Service] --> G1[AST Mutation Engine<br/>7 Backend Fault Operators]
+    G1 --> H1[Parallel Sandbox Runner<br/>Baseline Bug Triage + Workers]
+
+    I[Any REST Service<br/>Go / Node.js / C# / Java] --> G2[HTTP-Proxy Fault Mutator<br/>Live Traffic & Contract Faults]
+    G2 --> H2[Reverse Proxy Runner]
+
+    E --> H1
+    E --> H2
+    H1 --> J[Web Console SSE / CLI / JSON & MD Reports]
+    H2 --> J
 ```
 
 ---
 
-## AST Mutation Operators
+## Key Capabilities
 
-SpecMut never modifies source files in place. Every mutant is synthesized via Python's `ast` module and evaluated in an isolated temporary workspace:
-
-| Operator | Transformation | Bug Class Simulated |
-| :--- | :--- | :--- |
-| `status_code` | `HTTP_400/403/404/409/422` → `HTTP_200_OK` | Endpoint returns `200 OK` instead of rejecting invalid requests |
-| `guard_removal` | `if <cond>: raise ...` → `if <cond>: pass` | Forgotten permission check or skipped domain invariant |
-| `boundary_cmp` | `>=` ↔ `>`, `<=` ↔ `<`, `==` ↔ `!=` | Off-by-one threshold and limit errors |
-| `bool_logic` | `and` ↔ `or` | Broken compound validation conditions |
-| `arithmetic` | `+` ↔ `-` | Incorrect balance, fee, or counter calculations |
+* **7 Python AST Mutation Operators:** `status_code` (`4xx -> 200`), `guard_removal` (`if ...: raise -> pass`), `boundary_cmp` (`>= <-> >`, `== <-> !=`), `bool_logic` (`and <-> or`), `unary_not` (`not x -> x`), `arithmetic` (`+ <-> -`), and `return_value` (`True <-> False`, empty collections), with automatic exclusion of `logger.*` statements.
+* **Baseline Bug Triage:** Automatically detects tests failing on unmodified code, reports them separately as real defects, and excludes only those tests from the mutation baseline so `Mutation Score` stays accurate.
+* **Parallel Sandbox Execution & Custom Commands:** Runs isolated sandboxes concurrently (`--workers`) and supports arbitrary server launch commands (`--run-cmd`) beyond `uvicorn`.
+* **Language-Agnostic HTTP-Proxy Fault Mutator (`proxy-mutate`):** Sits between tests and any REST API (Go, Node.js, C#, Java, Rust) to inject network/contract faults (`4xx -> 200`, `500`, missing JSON fields, corrupted field types, empty `{}` bodies) without source code access.
+* **Mutation-Guided Test Refinement (`refine`):** Feeds `unified_diff` patches of survived mutants back into the LLM to synthesize targeted regression tests and appends them after AST validation.
+* **Built-in Web Console:** Dark/Light theme, RU/EN localization, live Server-Sent Events (SSE) progress streaming, operator breakdown bars, and interactive diff inspector.
 
 ---
 
-## Benchmark: Happy-Path Tests vs. SpecMut
-
-Running both suites against the included `demo_app` (Wallet & Transfers API with 35 AST mutation points across `main.py` and `service.py`):
-
-| Test Suite Strategy | Tests | Killed Mutants | Survived Mutants | Mutation Score | Quality Gate (`>= 80%`) |
-| :--- | ---: | ---: | ---: | ---: | :---: |
-| **Naive Happy-Path Suite** (`200/201` only) | 6 | 11 | 24 | **31.43%** | FAIL |
-| **SpecMut Adversarial Suite** (boundaries, auth, `4xx`) | 9 | 31 | 4 | **88.57%** | PASS |
-
----
-
-## Quickstart (Local)
+## Quickstart
 
 ### 1. Install dependencies with `uv`
 ```bash
@@ -60,58 +52,52 @@ uv sync
 cp .env.example .env
 ```
 
-### 2. Generate tests from an OpenAPI spec
-Using an OpenAI-compatible LLM (Ollama, OpenRouter, DeepSeek, Groq configured in `.env`):
+### 2. Launch the Web Console
 ```bash
-uv run specmut generate --spec [http://127.0.0.1:8000/openapi.json](http://127.0.0.1:8000/openapi.json) --out generated_tests/test_api.py
+uv run specmut serve --port 8080
 ```
+Open **`http://127.0.0.1:8080/`** to configure targets, stream AST mutations in real time, inspect diffs, and generate missing tests for survived mutants.
 
-Or run completely offline with the built-in deterministic mock generator:
-```bash
-uv run specmut generate --spec tests/fixtures/sample_openapi.json --mock-llm --out generated_tests/test_demo.py
-```
-
-### 3. Run full end-to-end pipeline (Generate + Mutate + Quality Gate)
+### 3. Run End-to-End CLI Pipeline
 ```bash
 uv run specmut run \
   --spec tests/fixtures/sample_openapi.json \
   --target demo_app/main.py \
   --target demo_app/service.py \
   --app demo_app.main:app \
+  --workers 4 \
   --mock-llm \
   --min-score 80
 ```
-Reports are saved automatically to `reports/report.json` and `reports/report.md` with unified diffs for every survived mutant.
+
+### 4. Close Coverage Gaps on Survived Mutants
+```bash
+uv run specmut refine \
+  --report reports/report.json \
+  --tests generated_tests/test_api_generated.py \
+  --mock-llm
+```
+
+### 5. Black-Box HTTP-Proxy Mutation Testing (Any Language)
+```bash
+uv run specmut proxy-mutate \
+  --spec [http://127.0.0.1:8000/openapi.json](http://127.0.0.1:8000/openapi.json) \
+  --tests generated_tests/test_api_generated.py \
+  --target-url [http://127.0.0.1:8000](http://127.0.0.1:8000)
+```
 
 ---
 
 ## Running with Docker Compose
 
-Start both the demo API (`:8000`) and the SpecMut microservice (`:8080`):
-
 ```bash
 docker compose up --build -d
 ```
-
-Trigger a validation job via HTTP:
-
-```bash
-curl -X POST [http://127.0.0.1:8080/jobs/run](http://127.0.0.1:8080/jobs/run) \
-  -H "Content-Type: application/json" \
-  -d '{
-    "spec_source": "http://demo-api:8000/openapi.json",
-    "target_paths": ["demo_app/main.py", "demo_app/service.py"],
-    "app_import": "demo_app.main:app",
-    "mock_llm": true,
-    "min_score": 80.0
-  }'
-```
-
-Interactive Swagger docs are available at `http://127.0.0.1:8080/docs`.
+Web Console & Swagger API docs will be available at **`http://127.0.0.1:8080/`** and **`http://127.0.0.1:8080/docs`**.
 
 ---
 
-## Development & Checks
+## Development & Quality Checks
 
 ```bash
 uv run ruff check src demo_app tests
