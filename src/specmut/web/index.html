@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SpecMut — Валидация API-тестов и AST-мутации</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="6" cy="6" r="2.5" />
+            <circle cx="18" cy="7" r="2.5" />
+            <circle cx="15" cy="18" r="2.5" />
+            <path d="M8.3 6.8l7.2.2" />
+            <path d="M7.6 8l5.8 8" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-name">SpecMut</span>
+          <span class="brand-tag" data-i18n="brandSubtitle">Генератор API-тестов и AST-мутатор</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="segmented-control" id="langSwitch" data-active="ru" role="group" aria-label="Language switch">
+          <button type="button" class="seg-btn active" data-lang="ru">RU</button>
+          <button type="button" class="seg-btn" data-lang="en">EN</button>
+        </div>
+
+        <button type="button" class="icon-btn" id="themeToggleBtn" aria-label="Переключить тему">
+          <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+          </svg>
+          <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="5" />
+            <line x1="12" y1="1" x2="12" y2="3" />
+            <line x1="12" y1="21" x2="12" y2="23" />
+            <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
+            <line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
+            <line x1="1" y1="12" x2="3" y2="12" />
+            <line x1="21" y1="12" x2="23" y2="12" />
+            <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
+            <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
+          </svg>
+        </button>
+
+        <button type="button" class="btn btn-secondary" id="viewTestsBtn" disabled>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="16 18 22 12 16 6" />
+            <polyline points="8 6 2 12 8 18" />
+          </svg>
+          <span data-i18n="btnViewTests">Код тестов</span>
+        </button>
+
+        <button type="button" class="btn btn-secondary" id="copyMarkdownBtn" disabled>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+          </svg>
+          <span data-i18n="btnCopyReport">Отчёт MD</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="sidebar">
+        <section class="panel config-panel">
+          <div class="panel-header">
+            <h2 class="panel-title" data-i18n="configTitle">Параметры запуска</h2>
+            <span class="panel-subtitle" data-i18n="configSubtitle">Настройка целевого сервиса и мутаций</span>
+          </div>
+
+          <form id="pipelineForm" class="config-form" novalidate>
+            <!-- Block 1: Target Service -->
+            <div class="form-section">
+              <div class="section-caption">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="2" y="3" width="20" height="14" rx="2" ry="2" />
+                  <line x1="8" y1="21" x2="16" y2="21" />
+                  <line x1="12" y1="17" x2="12" y2="21" />
+                </svg>
+                <span data-i18n="secTarget">Целевой проект</span>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" data-i18n="lblPreset">Готовый профиль</label>
+                <div class="custom-select" data-select="preset">
+                  <button type="button" class="custom-select-trigger" aria-haspopup="listbox" aria-expanded="false">
+                    <span class="custom-select-value" data-i18n="presetDemoFull">Demo API (полный набор тестов)</span>
+                    <svg class="chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                      <polyline points="6 9 12 15 18 9" />
+                    </svg>
+                  </button>
+                  <div class="custom-select-menu" role="listbox">
+                    <div class="custom-select-option selected" data-value="demo_mock" data-i18n="presetDemoFull">Demo API (полный набор тестов)</div>
+                    <div class="custom-select-option" data-value="demo_naive" data-i18n="presetDemoNaive">Demo API (только Happy-Path)</div>
+                    <div class="custom-select-option" data-value="demo_live" data-i18n="presetDemoLive">Demo API (своя LLM модель)</div>
+                    <div class="custom-select-option" data-value="custom" data-i18n="presetCustom">Внешний REST API проект</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="specSource" data-i18n="lblSpec">Спецификация OpenAPI</label>
+                <input
+                  type="text"
+                  id="specSource"
+                  class="text-input mono"
+                  value="tests/fixtures/sample_openapi.json"
+                  placeholder="http://127.0.0.1:8000/openapi.json"
+                  required
+                />
+                <span class="field-hint" data-i18n="hintSpec">URL или локальный путь к openapi.json</span>
+                <span class="field-error" id="specSourceError"></span>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="targetPaths" data-i18n="lblTargets">Файлы для мутаций</label>
+                <input
+                  type="text"
+                  id="targetPaths"
+                  class="text-input mono"
+                  value="demo_app/main.py, demo_app/service.py"
+                  placeholder="app/routes.py, app/services.py"
+                  required
+                />
+                <span class="field-hint" data-i18n="hintTargets">Python-файлы или папки через запятую</span>
+                <span class="field-error" id="targetPathsError"></span>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="appImport" data-i18n="lblAppImport">Точка входа ASGI</label>
+                <input
+                  type="text"
+                  id="appImport"
+                  class="text-input mono"
+                  value="demo_app.main:app"
+                  placeholder="app.main:app"
+                  required
+                />
+              </div>
+            </div>
+
+            <!-- Block 2: Generator & Quality Gate -->
+            <div class="form-section">
+              <div class="section-caption">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                </svg>
+                <span data-i18n="secValidation">Генерация и критерии</span>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" data-i18n="lblGenerator">Режим генератора</label>
+                <div class="custom-select" data-select="engineMode">
+                  <button type="button" class="custom-select-trigger" aria-haspopup="listbox" aria-expanded="false">
+                    <span class="custom-select-value" data-i18n="modeMockFull">Встроенный шаблон (негативные и граничные)</span>
+                    <svg class="chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                      <polyline points="6 9 12 15 18 9" />
+                    </svg>
+                  </button>
+                  <div class="custom-select-menu" role="listbox">
+                    <div class="custom-select-option selected" data-value="mock_full" data-i18n="modeMockFull">Встроенный шаблон (негативные и граничные)</div>
+                    <div class="custom-select-option" data-value="mock_naive" data-i18n="modeMockNaive">Встроенный шаблон (только 200 OK)</div>
+                    <div class="custom-select-option" data-value="live_llm" data-i18n="modeLiveLlm">OpenAI-совместимый API / Ollama</div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Live LLM Overrides (shown only when live_llm is selected) -->
+              <div class="llm-drawer" id="llmConfigDrawer">
+                <div class="llm-drawer-inner">
+                  <div class="field-group">
+                    <label class="field-label" for="llmBaseUrl">LLM Base URL</label>
+                    <input
+                      type="text"
+                      id="llmBaseUrl"
+                      class="text-input mono"
+                      placeholder="http://localhost:11434/v1"
+                    />
+                  </div>
+                  <div class="field-row">
+                    <div class="field-group">
+                      <label class="field-label" for="llmModel">Model</label>
+                      <input
+                        type="text"
+                        id="llmModel"
+                        class="text-input mono"
+                        placeholder="qwen2.5-coder:7b"
+                      />
+                    </div>
+                    <div class="field-group">
+                      <label class="field-label" for="llmApiKey">API Key</label>
+                      <input
+                        type="password"
+                        id="llmApiKey"
+                        class="text-input mono"
+                        placeholder="из .env"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field-group">
+                  <label class="field-label" for="minScore" data-i18n="lblGate">Порог качества (%)</label>
+                  <div class="stepper" data-stepper data-min="0" data-max="100" data-step="5">
+                    <button type="button" class="stepper-btn" data-action="dec" aria-label="Уменьшить">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                        <line x1="5" y1="12" x2="19" y2="12" />
+                      </svg>
+                    </button>
+                    <input type="text" inputmode="numeric" id="minScore" class="stepper-input mono" value="80" />
+                    <button type="button" class="stepper-btn" data-action="inc" aria-label="Увеличить">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                        <line x1="12" y1="5" x2="12" y2="19" />
+                        <line x1="5" y1="12" x2="19" y2="12" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="field-group">
+                  <label class="field-label" for="workersCount" data-i18n="lblWorkers">Потоки (Workers)</label>
+                  <div class="stepper" data-stepper data-min="1" data-max="16" data-step="1">
+                    <button type="button" class="stepper-btn" data-action="dec" aria-label="Уменьшить">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                        <line x1="5" y1="12" x2="19" y2="12" />
+                      </svg>
+                    </button>
+                    <input type="text" inputmode="numeric" id="workersCount" class="stepper-input mono" value="4" />
+                    <button type="button" class="stepper-btn" data-action="inc" aria-label="Увеличить">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                        <line x1="12" y1="5" x2="12" y2="19" />
+                        <line x1="5" y1="12" x2="19" y2="12" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Block 3: Collapsible Advanced Settings -->
+            <div class="accordion" id="advancedAccordion">
+              <button type="button" class="accordion-trigger" id="advancedToggleBtn" aria-expanded="false">
+                <span class="accordion-title">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="4" y1="21" x2="4" y2="14" />
+                    <line x1="4" y1="10" x2="4" y2="3" />
+                    <line x1="12" y1="21" x2="12" y2="12" />
+                    <line x1="12" y1="8" x2="12" y2="3" />
+                    <line x1="20" y1="21" x2="20" y2="16" />
+                    <line x1="20" y1="12" x2="20" y2="3" />
+                    <line x1="1" y1="14" x2="7" y2="14" />
+                    <line x1="9" y1="8" x2="15" y2="8" />
+                    <line x1="17" y1="16" x2="23" y2="16" />
+                  </svg>
+                  <span data-i18n="secAdvanced">Дополнительные параметры</span>
+                </span>
+                <svg class="chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <polyline points="6 9 12 15 18 9" />
+                </svg>
+              </button>
+
+              <div class="accordion-body" id="advancedBody">
+                <div class="accordion-inner">
+                  <div class="field-row">
+                    <div class="field-group">
+                      <label class="field-label" for="projectRoot" data-i18n="lblRoot">Корень проекта</label>
+                      <input type="text" id="projectRoot" class="text-input mono" value="." placeholder="." />
+                    </div>
+
+                    <div class="field-group">
+                      <label class="field-label" for="maxMutants" data-i18n="lblMaxMutants">Лимит мутантов</label>
+                      <div class="stepper" data-stepper data-min="1" data-max="500" data-step="5" data-allow-empty="true">
+                        <button type="button" class="stepper-btn" data-action="dec" aria-label="Уменьшить">
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                            <line x1="5" y1="12" x2="19" y2="12" />
+                          </svg>
+                        </button>
+                        <input type="text" inputmode="numeric" id="maxMutants" class="stepper-input mono" placeholder="Все" />
+                        <button type="button" class="stepper-btn" data-action="inc" aria-label="Увеличить">
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                            <line x1="12" y1="5" x2="12" y2="19" />
+                            <line x1="5" y1="12" x2="19" y2="12" />
+                          </svg>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="field-group">
+                    <label class="field-label" for="runCmd" data-i18n="lblRunCmd">Команда запуска сервера</label>
+                    <input
+                      type="text"
+                      id="runCmd"
+                      class="text-input mono"
+                      placeholder="{python} -m uvicorn {app_import} --port {port}"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <button type="submit" class="btn btn-primary btn-full" id="runBtn">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="5 3 19 12 5 21 5 3" />
+              </svg>
+              <span data-i18n="btnRun">Запустить проверку</span>
+            </button>
+          </form>
+        </section>
+      </aside>
+
+      <main class="main-content">
+        <section class="panel progress-banner" id="progressBanner">
+          <div class="progress-meta">
+            <div class="progress-status-wrap">
+              <span class="stage-badge" id="stageBadge" data-i18n="stageIdle">ОЖИДАНИЕ</span>
+              <span class="stage-text" id="stageText" data-i18n="stageIdleHint">Укажите параметры слева и запустите проверку</span>
+            </div>
+            <div class="progress-numbers mono">
+              <span id="progressCounter">0 / 0</span>
+              <span class="divider"></span>
+              <span id="elapsedTimer">0.0s</span>
+            </div>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="progressFill" style="width: 0%"></div>
+          </div>
+        </section>
+
+        <section class="kpi-grid">
+          <article class="kpi-card score-card">
+            <div class="score-ring-wrap">
+              <svg class="score-ring" width="76" height="76" viewBox="0 0 80 80">
+                <circle class="ring-bg" cx="40" cy="40" r="33" />
+                <circle class="ring-fg" id="scoreRingCircle" cx="40" cy="40" r="33" stroke-dasharray="207.35" stroke-dashoffset="207.35" />
+              </svg>
+              <span class="score-ring-label mono" id="scoreRingText">0%</span>
+            </div>
+            <div class="kpi-info">
+              <span class="kpi-label" data-i18n="kpiScore">Mutation Score</span>
+              <div class="kpi-subrow">
+                <span class="gate-badge neutral" id="gateBadge" data-i18n="gateWaiting">Не запускалось</span>
+              </div>
+              <span class="kpi-hint" id="specMetaHint" data-i18n="specNotLoaded">Спецификация не загружена</span>
+            </div>
+          </article>
+
+          <article class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label" data-i18n="kpiKilled">Поймано мутантов</span>
+              <span class="kpi-icon emerald">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" />
+                  <polyline points="22 4 12 14.01 9 11.01" />
+                </svg>
+              </span>
+            </div>
+            <div class="kpi-value mono" id="killedValue">0</div>
+            <span class="kpi-hint" id="timeoutHint">Включая 0 таймаутов</span>
+          </article>
+
+          <article class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label" data-i18n="kpiSurvived">Выжило мутантов</span>
+              <span class="kpi-icon rose">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="10" />
+                  <line x1="15" y1="9" x2="9" y2="15" />
+                  <line x1="9" y1="9" x2="15" y2="15" />
+                </svg>
+              </span>
+            </div>
+            <div class="kpi-value mono" id="survivedValue">0</div>
+            <span class="kpi-hint" data-i18n="kpiSurvivedHint">Пропущенные тестами поломки</span>
+          </article>
+
+          <article class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label" data-i18n="kpiBugs">Баги в исходнике</span>
+              <span class="kpi-icon amber">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+                  <line x1="12" y1="9" x2="12" y2="13" />
+                  <line x1="12" y1="17" x2="12.01" y2="17" />
+                </svg>
+              </span>
+            </div>
+            <div class="kpi-value mono" id="baselineBugsValue">0</div>
+            <span class="kpi-hint" id="testsCountHint">0 тестов сгенерировано</span>
+          </article>
+        </section>
+
+        <div class="insights-grid">
+          <section class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title" data-i18n="opTitle">Эффективность по AST-операторам</h2>
+              <span class="panel-subtitle" data-i18n="opSubtitle">Доля пойманных мутаций по типам проверок</span>
+            </div>
+            <div class="operator-list" id="operatorList">
+              <div class="empty-state compact" data-i18n="opEmpty">Запустите проверку для анализа операторов.</div>
+            </div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title" data-i18n="triageTitle">Найденные баги до мутаций</h2>
+              <span class="panel-subtitle" data-i18n="triageSubtitle">Ошибки в исходном коде целевого сервиса</span>
+            </div>
+            <div class="triage-list" id="triageList">
+              <div class="empty-state compact" data-i18n="triageEmpty">Дефекты на исходном коде не обнаружены.</div>
+            </div>
+          </section>
+        </div>
+
+        <section class="panel inspector-panel">
+          <div class="inspector-header">
+            <div>
+              <h2 class="panel-title" data-i18n="inspectorTitle">Инспектор мутаций и diff</h2>
+              <span class="panel-subtitle" data-i18n="inspectorSubtitle">Детальный просмотр изменений AST и пробелов в тестах</span>
+            </div>
+            <div class="inspector-controls">
+              <div class="filter-tabs" role="tablist">
+                <button type="button" class="filter-tab active" data-filter="all">
+                  <span class="tab-label" data-i18n="tabAll">Все</span>
+                  <span class="tab-count" id="countAll">0</span>
+                </button>
+                <button type="button" class="filter-tab" data-filter="survived">
+                  <span class="tab-label" data-i18n="tabSurvived">Выжившие</span>
+                  <span class="tab-count" id="countSurvived">0</span>
+                </button>
+                <button type="button" class="filter-tab" data-filter="killed">
+                  <span class="tab-label" data-i18n="tabKilled">Пойманные</span>
+                  <span class="tab-count" id="countKilled">0</span>
+                </button>
+              </div>
+              <div class="search-box">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="11" cy="11" r="8" />
+                  <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                </svg>
+                <input type="text" id="mutantSearch" data-i18n-placeholder="searchPlaceholder" placeholder="Поиск по файлу, оператору или строке..." />
+              </div>
+            </div>
+          </div>
+
+          <div class="mutant-feed" id="mutantFeed">
+            <div class="empty-state">
+              <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="16 18 22 12 16 6" />
+                <polyline points="8 6 2 12 8 18" />
+              </svg>
+              <p data-i18n="feedEmpty">Мутанты ещё не запускались. Нажмите «Запустить проверку» на левой панели.</p>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Generated Pytest Code Modal -->
+  <div class="modal-backdrop" id="testsModal" aria-hidden="true">
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modal-header">
+        <div>
+          <h3 class="modal-title" id="modalTitle" data-i18n="modalTitle">Сгенерированный набор pytest</h3>
+          <span class="panel-subtitle mono" id="modalSubtitle">test_api_generated.py</span>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" id="copyCodeBtn">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+            </svg>
+            <span data-i18n="btnCopyCode">Скопировать код</span>
+          </button>
+          <button type="button" class="icon-close-btn" id="closeModalBtn" aria-label="Закрыть окно">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <pre class="code-viewer mono" id="generatedCodeBlock"></pre>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
