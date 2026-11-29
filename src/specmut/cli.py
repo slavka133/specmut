@@ -92,6 +92,13 @@ def mutate_cmd(
         str | None,
         typer.Option("--run-cmd", help="Custom server launch command using {port}"),
     ] = None,
+    build_cmd: Annotated[
+        str | None,
+        typer.Option(
+            "--build-cmd",
+            help="Optional build command before server start (e.g. C++/TS)",
+        ),
+    ] = None,
     project_root: Annotated[
         Path,
         typer.Option("--project-root", help="Root directory of the target project"),
@@ -131,6 +138,7 @@ def mutate_cmd(
         timeout_seconds=timeout,
         workers=workers,
         run_cmd=run_cmd,
+        build_cmd=build_cmd,
     )
 
     with Progress(
@@ -176,6 +184,13 @@ def run_pipeline_cmd(
     run_cmd: Annotated[
         str | None,
         typer.Option("--run-cmd", help="Custom server launch command using {port}"),
+    ] = None,
+    build_cmd: Annotated[
+        str | None,
+        typer.Option(
+            "--build-cmd",
+            help="Optional build command before server start (e.g. C++/TS)",
+        ),
     ] = None,
     project_root: Annotated[
         Path,
@@ -239,6 +254,7 @@ def run_pipeline_cmd(
         timeout_seconds=timeout,
         workers=workers,
         run_cmd=run_cmd,
+        build_cmd=build_cmd,
     )
 
     with Progress(

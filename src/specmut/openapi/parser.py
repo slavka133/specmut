@@ -284,3 +284,30 @@ def parse_openapi_dict(raw_spec: dict[str, Any]) -> OpenAPISpec:
         base_url=base_url,
         endpoints=endpoints,
     )
+
+
+def chunk_openapi_spec(spec: OpenAPISpec, max_endpoints_per_chunk: int = 8) -> list[OpenAPISpec]:
+    """Splits large OpenAPI specs into domain-grouped chunks to prevent LLM context overflow."""
+    if len(spec.endpoints) <= max_endpoints_per_chunk:
+        return [spec]
+
+    buckets: dict[str, list[EndpointSpec]] = {}
+    for ep in spec.endpoints:
+        group_key = ep.tags[0] if ep.tags else (ep.path.strip("/").split("/", 1)[0] or "default")
+        buckets.setdefault(group_key, []).append(ep)
+
+    chunks: list[OpenAPISpec] = []
+    current_batch: list[EndpointSpec] = []
+
+    for group_endpoints in buckets.values():
+        for i in range(0, len(group_endpoints), max_endpoints_per_chunk):
+            piece = group_endpoints[i : i + max_endpoints_per_chunk]
+            if len(current_batch) + len(piece) > max_endpoints_per_chunk and current_batch:
+                chunks.append(spec.model_copy(update={"endpoints": current_batch}))
+                current_batch = []
+            current_batch.extend(piece)
+
+    if current_batch:
+        chunks.append(spec.model_copy(update={"endpoints": current_batch}))
+
+    return chunks

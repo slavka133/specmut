@@ -26,6 +26,7 @@ IGNORE_PATTERNS = shutil.ignore_patterns(
     ".pytest_cache",
     ".mypy_cache",
     ".ruff_cache",
+    "node_modules",
     "generated_tests",
     "reports",
 )
@@ -66,6 +67,26 @@ def _find_free_port() -> int:
         sock.bind(("127.0.0.1", 0))
         port: int = sock.getsockname()[1]
         return port
+
+
+def _terminate_proc(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    else:
+        proc.terminate()
+    try:
+        proc.wait(timeout=3.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=2.0)
 
 
 def _wait_for_server(
@@ -123,6 +144,8 @@ class MutationRunner:
         health_path: str = "/health",
         workers: int = 4,
         run_cmd: str | None = None,
+        build_cmd: str | None = None,
+        in_process_asgi: bool = True,
     ) -> None:
         self.project_root = project_root.resolve()
         self.app_import = app_import
@@ -131,16 +154,21 @@ class MutationRunner:
         self.health_path = health_path
         self.workers = max(1, workers)
         self.run_cmd = run_cmd
+        self.build_cmd = build_cmd
+        self.in_process_asgi = in_process_asgi and (run_cmd is None)
+
+    def _split_cmd(self, raw_cmd: str, port: int = 0) -> list[str]:
+        formatted = raw_cmd.format(
+            python=sys.executable,
+            app_import=self.app_import,
+            port=port,
+        )
+        parts = shlex.split(formatted, posix=(os.name != "nt"))
+        return [p.strip('"').strip("'") for p in parts]
 
     def _build_server_command(self, port: int) -> list[str]:
         if self.run_cmd:
-            formatted = self.run_cmd.format(
-                python=sys.executable,
-                app_import=self.app_import,
-                port=port,
-            )
-            parts = shlex.split(formatted, posix=(os.name != "nt"))
-            return [p.strip('"').strip("'") for p in parts]
+            return self._split_cmd(self.run_cmd, port=port)
 
         return [
             sys.executable,
@@ -155,13 +183,67 @@ class MutationRunner:
             "error",
         ]
 
+    def _run_pytest_process(
+        self,
+        sandbox_root: Path,
+        env: dict[str, str],
+        junit_path: Path,
+        excluded_test_names: list[str] | None,
+        collect_junit: bool,
+        use_asgi_plugin: bool,
+    ) -> tuple[MutantStatus, str, int, list[BaselineFailure]]:
+        pytest_args = [
+            sys.executable,
+            "-m",
+            "pytest",
+            str(self.test_file),
+            "-q",
+            f"--timeout={self.timeout_seconds}",
+        ]
+        if use_asgi_plugin:
+            pytest_args.extend(["-p", "specmut.mutator.asgi_plugin"])
+
+        if not collect_junit:
+            pytest_args.append("-x")
+        else:
+            pytest_args.append(f"--junitxml={junit_path}")
+
+        if excluded_test_names:
+            unique_names = sorted(set(excluded_test_names))
+            expr = "not (" + " or ".join(unique_names) + ")"
+            pytest_args.extend(["-k", expr])
+
+        try:
+            proc = subprocess.run(
+                pytest_args,
+                cwd=sandbox_root,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout_seconds + 8,
+            )
+        except subprocess.TimeoutExpired:
+            return "timeout", f"Pytest exceeded {self.timeout_seconds}s timeout", 0, []
+
+        combined_out = (proc.stdout + "\n" + proc.stderr).strip()
+        if use_asgi_plugin and proc.returncode in {2, 3, 4}:
+            return "error", f"ASGI app failed to load:\n{combined_out}", 0, []
+
+        total_cases, baseline_failures = (
+            _parse_junit_baseline(junit_path) if collect_junit else (0, [])
+        )
+        if proc.returncode == 0:
+            return "survived", combined_out, total_cases, baseline_failures
+        return "killed", combined_out, total_cases, baseline_failures
+
     def _run_isolated_suite(
         self,
         override_file: tuple[str, str] | None = None,
         excluded_test_names: list[str] | None = None,
         collect_junit: bool = False,
     ) -> tuple[MutantStatus, str, int, list[BaselineFailure]]:
-        with tempfile.TemporaryDirectory(prefix="specmut_") as tmp_dir:
+        with tempfile.TemporaryDirectory(prefix="specmut_", ignore_cleanup_errors=True) as tmp_dir:
             tmp_path = Path(tmp_dir)
             sandbox_root = tmp_path / "workspace"
             server_log_path = tmp_path / "server.log"
@@ -173,15 +255,44 @@ class MutationRunner:
                 target_file = sandbox_root / rel_path
                 target_file.write_text(content, encoding="utf-8")
 
-            port = _find_free_port()
-            base_url = f"http://127.0.0.1:{port}"
             env = os.environ.copy()
-            env["PYTHONPATH"] = str(sandbox_root)
-            env["TARGET_BASE_URL"] = base_url
-            env["SPECMUT_TARGET_URL"] = base_url
+            src_root = Path(__file__).resolve().parents[2]
+            env["PYTHONPATH"] = f"{sandbox_root}{os.pathsep}{src_root}"
             env["NO_PROXY"] = "127.0.0.1,localhost"
             env["no_proxy"] = "127.0.0.1,localhost"
 
+            if self.build_cmd:
+                build_proc = subprocess.run(
+                    self._split_cmd(self.build_cmd),
+                    cwd=sandbox_root,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                if build_proc.returncode != 0:
+                    build_err = (build_proc.stdout + "\n" + build_proc.stderr).strip()
+                    return "error", f"Build command failed:\n{build_err}", 0, []
+
+            if self.in_process_asgi:
+                base_url = "http://specmut.local"
+                env["TARGET_BASE_URL"] = base_url
+                env["SPECMUT_TARGET_URL"] = base_url
+                env["SPECMUT_ASGI_APP"] = self.app_import
+                return self._run_pytest_process(
+                    sandbox_root=sandbox_root,
+                    env=env,
+                    junit_path=junit_path,
+                    excluded_test_names=excluded_test_names,
+                    collect_junit=collect_junit,
+                    use_asgi_plugin=True,
+                )
+
+            port = _find_free_port()
+            base_url = f"http://127.0.0.1:{port}"
+            env["TARGET_BASE_URL"] = base_url
+            env["SPECMUT_TARGET_URL"] = base_url
             server_cmd = self._build_server_command(port)
 
             with server_log_path.open("w", encoding="utf-8") as log_file:
@@ -197,66 +308,21 @@ class MutationRunner:
 
                 try:
                     if not _wait_for_server(base_url, self.health_path, server_proc):
-                        server_proc.terminate()
-                        try:
-                            server_proc.wait(timeout=2.0)
-                        except subprocess.TimeoutExpired:
-                            server_proc.kill()
+                        _terminate_proc(server_proc)
                         log_file.flush()
                         err_text = server_log_path.read_text(encoding="utf-8", errors="replace")
                         return "error", f"Target server failed to start:\n{err_text}", 0, []
 
-                    pytest_args = [
-                        sys.executable,
-                        "-m",
-                        "pytest",
-                        str(self.test_file),
-                        "-q",
-                        f"--timeout={self.timeout_seconds}",
-                    ]
-                    if not collect_junit:
-                        pytest_args.append("-x")
-                    else:
-                        pytest_args.append(f"--junitxml={junit_path}")
-
-                    if excluded_test_names:
-                        unique_names = sorted(set(excluded_test_names))
-                        expr = "not (" + " or ".join(unique_names) + ")"
-                        pytest_args.extend(["-k", expr])
-
-                    try:
-                        proc = subprocess.run(
-                            pytest_args,
-                            cwd=sandbox_root,
-                            env=env,
-                            stdin=subprocess.DEVNULL,
-                            capture_output=True,
-                            text=True,
-                            timeout=self.timeout_seconds + 8,
-                        )
-                    except subprocess.TimeoutExpired:
-                        return (
-                            "timeout",
-                            f"Pytest exceeded {self.timeout_seconds}s timeout",
-                            0,
-                            [],
-                        )
-
-                    combined_out = (proc.stdout + "\n" + proc.stderr).strip()
-                    total_cases, baseline_failures = (
-                        _parse_junit_baseline(junit_path) if collect_junit else (0, [])
+                    return self._run_pytest_process(
+                        sandbox_root=sandbox_root,
+                        env=env,
+                        junit_path=junit_path,
+                        excluded_test_names=excluded_test_names,
+                        collect_junit=collect_junit,
+                        use_asgi_plugin=False,
                     )
-
-                    if proc.returncode == 0:
-                        return "survived", combined_out, total_cases, baseline_failures
-                    return "killed", combined_out, total_cases, baseline_failures
                 finally:
-                    if server_proc.poll() is None:
-                        server_proc.terminate()
-                        try:
-                            server_proc.wait(timeout=3.0)
-                        except subprocess.TimeoutExpired:
-                            server_proc.kill()
+                    _terminate_proc(server_proc)
 
     def run_baseline(self) -> tuple[bool, str, list[BaselineFailure]]:
         status, output, total_cases, failures = self._run_isolated_suite(

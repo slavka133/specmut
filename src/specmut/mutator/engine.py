@@ -6,6 +6,9 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from specmut.mutator.operators import apply_mutation_site, discover_mutation_sites
+from specmut.mutator.polyglot import POLYGLOT_EXTENSIONS, build_polyglot_mutations
+
+SUPPORTED_EXTENSIONS = {".py", *POLYGLOT_EXTENSIONS}
 
 
 class MutantSpec(BaseModel):
@@ -14,73 +17,104 @@ class MutantSpec(BaseModel):
     operator: str
     description: str
     lineno: int
-    diff: str
     mutated_source: str
+    diff: str
 
 
 class MutationEngine:
     def __init__(self, project_root: Path) -> None:
         self.project_root = project_root.resolve()
 
-    def collect_python_files(self, target_paths: list[Path]) -> list[Path]:
+    def _collect_source_files(self, targets: list[Path]) -> list[Path]:
         files: list[Path] = []
-        for raw_path in target_paths:
-            resolved = (
-                raw_path if raw_path.is_absolute() else (self.project_root / raw_path)
-            ).resolve()
-            if resolved.is_file() and resolved.suffix == ".py":
+        for target in targets:
+            resolved = target if target.is_absolute() else (self.project_root / target)
+            resolved = resolved.resolve()
+            if resolved.is_file() and resolved.suffix.lower() in SUPPORTED_EXTENSIONS:
                 files.append(resolved)
             elif resolved.is_dir():
-                for py_file in sorted(resolved.rglob("*.py")):
-                    if py_file.name != "__init__.py" and "__pycache__" not in py_file.parts:
-                        files.append(py_file)
-        return files
+                for candidate in sorted(resolved.rglob("*")):
+                    if (
+                        candidate.is_file()
+                        and candidate.suffix.lower() in SUPPORTED_EXTENSIONS
+                        and not candidate.name.startswith("test_")
+                        and "node_modules" not in candidate.parts
+                        and ".venv" not in candidate.parts
+                    ):
+                        files.append(candidate)
+        seen: set[Path] = set()
+        unique: list[Path] = []
+        for f in files:
+            if f not in seen:
+                seen.add(f)
+                unique.append(f)
+        return unique
 
-    def generate_mutants_for_file(self, file_path: Path, start_index: int = 1) -> list[MutantSpec]:
-        resolved = (
-            file_path if file_path.is_absolute() else (self.project_root / file_path)
-        ).resolve()
-        rel_path = resolved.relative_to(self.project_root).as_posix()
-        raw_source = resolved.read_text(encoding="utf-8")
-        base_tree = ast.parse(raw_source, filename=rel_path)
-        baseline_normalized = ast.unparse(base_tree) + "\n"
-
-        sites = discover_mutation_sites(base_tree)
+    def generate_mutants(self, targets: list[Path]) -> list[MutantSpec]:
+        source_files = self._collect_source_files(targets)
         mutants: list[MutantSpec] = []
+        counter = 1
 
-        for offset, site in enumerate(sites):
-            cloned_tree = copy.deepcopy(base_tree)
-            apply_mutation_site(cloned_tree, site)
-            mutated_source = ast.unparse(cloned_tree) + "\n"
+        for file_path in source_files:
+            try:
+                rel_path = file_path.relative_to(self.project_root).as_posix()
+            except ValueError:
+                rel_path = file_path.name
 
-            diff_lines = difflib.unified_diff(
-                baseline_normalized.splitlines(),
-                mutated_source.splitlines(),
-                fromfile=f"a/{rel_path}",
-                tofile=f"b/{rel_path}",
-                lineterm="",
-                n=2,
-            )
-            diff_text = "\n".join(diff_lines)
-            mutant_num = start_index + offset
+            if file_path.suffix.lower() in POLYGLOT_EXTENSIONS:
+                poly_items = build_polyglot_mutations(file_path, rel_path, counter)
+                for m_id, r_path, op, desc, lineno, m_src, diff_str in poly_items:
+                    counter += 1
+                    mutants.append(
+                        MutantSpec(
+                            mutant_id=m_id,
+                            relative_file=r_path,
+                            operator=op,
+                            description=desc,
+                            lineno=lineno,
+                            mutated_source=m_src,
+                            diff=diff_str,
+                        )
+                    )
+                continue
 
-            mutants.append(
-                MutantSpec(
-                    mutant_id=f"MUT-{mutant_num:03d}",
-                    relative_file=rel_path,
-                    operator=site.operator,
-                    description=site.description,
-                    lineno=site.lineno,
-                    diff=diff_text,
-                    mutated_source=mutated_source,
+            original_source = file_path.read_text(encoding="utf-8")
+            base_tree = ast.parse(original_source, filename=rel_path)
+            canonical_original = ast.unparse(base_tree)
+            sites = discover_mutation_sites(base_tree)
+
+            for site in sites:
+                mutated_tree = copy.deepcopy(base_tree)
+                apply_mutation_site(mutated_tree, site)
+                mutated_source = ast.unparse(mutated_tree)
+
+                if mutated_source == canonical_original:
+                    continue
+
+                mutant_id = f"MUT-{counter:03d}"
+                counter += 1
+
+                diff_lines = list(
+                    difflib.unified_diff(
+                        canonical_original.splitlines(),
+                        mutated_source.splitlines(),
+                        fromfile=f"a/{rel_path}",
+                        tofile=f"b/{rel_path}",
+                        lineterm="",
+                        n=2,
+                    )
                 )
-            )
+
+                mutants.append(
+                    MutantSpec(
+                        mutant_id=mutant_id,
+                        relative_file=rel_path,
+                        operator=site.operator,
+                        description=site.description,
+                        lineno=site.lineno,
+                        mutated_source=mutated_source + "\n",
+                        diff="\n".join(diff_lines),
+                    )
+                )
 
         return mutants
-
-    def generate_mutants(self, target_paths: list[Path]) -> list[MutantSpec]:
-        all_mutants: list[MutantSpec] = []
-        for py_file in self.collect_python_files(target_paths):
-            batch = self.generate_mutants_for_file(py_file, start_index=len(all_mutants) + 1)
-            all_mutants.extend(batch)
-        return all_mutants

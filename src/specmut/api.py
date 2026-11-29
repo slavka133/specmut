@@ -38,6 +38,7 @@ class RunJobRequest(BaseModel):
     target_paths: list[str] = Field(..., min_length=1, description="Target Python files/folders")
     app_import: str = Field(default="demo_app.main:app", description="ASGI target import path")
     run_cmd: str | None = Field(default=None, description="Optional custom server launch command")
+    build_cmd: str | None = Field(default=None, description="Optional pre-start build command")
     project_root: str = Field(default=".", description="Target project root directory")
     min_score: float = Field(default=80.0, ge=0.0, le=100.0)
     timeout_seconds: int = Field(default=10, ge=1, le=120)
@@ -133,6 +134,7 @@ def _execute_pipeline(job_id: str, req: RunJobRequest) -> None:
             timeout_seconds=req.timeout_seconds,
             workers=req.workers,
             run_cmd=req.run_cmd,
+            build_cmd=req.build_cmd,
         )
         summary = runner.run_campaign(mutants, on_progress=on_mutant_done)
         report = MutationReport.from_run(

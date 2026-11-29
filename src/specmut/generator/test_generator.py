@@ -1,3 +1,4 @@
+import ast
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -10,6 +11,7 @@ from specmut.generator.prompts import (
 )
 from specmut.generator.sanitizer import CodeSanitizationError, sanitize_generated_code
 from specmut.openapi.models import OpenAPISpec
+from specmut.openapi.parser import chunk_openapi_spec
 
 
 class TestGenerationError(Exception):
@@ -29,7 +31,7 @@ class TestGenerator:
         self.client = client
         self.max_retries = max_retries
 
-    def generate_to_file(self, spec: OpenAPISpec, output_path: Path) -> GenerationResult:
+    def _generate_chunk(self, spec: OpenAPISpec) -> tuple[str, int, int]:
         prompt = build_generation_prompt(spec)
         last_error = "Unknown generation failure"
         raw_output = ""
@@ -38,15 +40,7 @@ class TestGenerator:
             raw_output = self.client.generate(SYSTEM_PROMPT, prompt)
             try:
                 clean_code, test_count = sanitize_generated_code(raw_output)
-                output_path.parent.mkdir(parents=True, exist_ok=True)
-                output_path.write_text(clean_code, encoding="utf-8")
-                return GenerationResult(
-                    output_path=output_path,
-                    model_name=self.client.model_name,
-                    attempts=attempt,
-                    test_count=test_count,
-                    code=clean_code,
-                )
+                return clean_code, test_count, attempt
             except CodeSanitizationError as exc:
                 last_error = str(exc)
                 prompt = build_repair_prompt(raw_output, last_error)
@@ -54,4 +48,58 @@ class TestGenerator:
         raise TestGenerationError(
             f"Failed to generate valid pytest suite after {self.max_retries + 1} attempts: "
             f"{last_error}"
+        )
+
+    def generate_to_file(self, spec: OpenAPISpec, output_path: Path) -> GenerationResult:
+        chunks = chunk_openapi_spec(spec, max_endpoints_per_chunk=8)
+
+        if len(chunks) == 1:
+            clean_code, test_count, attempts = self._generate_chunk(chunks[0])
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_text(clean_code, encoding="utf-8")
+            return GenerationResult(
+                output_path=output_path,
+                model_name=self.client.model_name,
+                attempts=attempts,
+                test_count=test_count,
+                code=clean_code,
+            )
+
+        chunk_outputs = [self._generate_chunk(chunk) for chunk in chunks]
+        base_tree = ast.parse(chunk_outputs[0][0])
+        seen_names = {
+            node.name
+            for node in base_tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+
+        for extra_code, _, _ in chunk_outputs[1:]:
+            extra_tree = ast.parse(extra_code)
+            for node in extra_tree.body:
+                if (
+                    isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.name.startswith("test_")
+                    and node.name not in seen_names
+                ):
+                    seen_names.add(node.name)
+                    base_tree.body.append(node)
+
+        ast.fix_missing_locations(base_tree)
+        merged_code = ast.unparse(base_tree) + "\n"
+        total_tests = sum(
+            1
+            for node in base_tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name.startswith("test_")
+        )
+        total_attempts = sum(item[2] for item in chunk_outputs)
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(merged_code, encoding="utf-8")
+        return GenerationResult(
+            output_path=output_path,
+            model_name=self.client.model_name,
+            attempts=total_attempts,
+            test_count=total_tests,
+            code=merged_code,
         )
