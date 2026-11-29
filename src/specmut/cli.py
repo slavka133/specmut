@@ -1,1 +1,259 @@
-// cli.py
+from pathlib import Path
+from typing import Annotated, Literal, cast
+
+import typer
+import uvicorn
+from rich.console import Console
+from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
+
+from specmut.config import Settings, get_settings
+from specmut.generator.llm_client import LLMClient, MockLLMClient, OpenAICompatibleClient
+from specmut.generator.test_generator import TestGenerationError, TestGenerator
+from specmut.mutator.engine import MutationEngine
+from specmut.mutator.runner import MutationRunner
+from specmut.openapi.parser import OpenAPIParseError, load_openapi_spec
+from specmut.reporting.formatters import render_console_report, save_reports
+from specmut.reporting.models import MutationReport
+
+app = typer.Typer(
+    name="specmut",
+    help="LLM-powered OpenAPI test generator and AST mutation validator.",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+def _resolve_llm_client(settings: Settings, mock_llm: bool, mock_mode: str) -> LLMClient:
+    if mock_llm:
+        if mock_mode not in {"full", "naive"}:
+            raise typer.BadParameter("--mock-mode must be either 'full' or 'naive'")
+        return MockLLMClient(mode=cast(Literal["full", "naive"], mock_mode))
+    return OpenAICompatibleClient(
+        base_url=settings.llm_base_url,
+        api_key=settings.llm_api_key,
+        model=settings.llm_model,
+        temperature=settings.llm_temperature,
+    )
+
+
+@app.command("generate")
+def generate_cmd(
+    spec: Annotated[
+        str,
+        typer.Option("--spec", "-s", help="Path or URL to openapi.json"),
+    ],
+    out: Annotated[
+        Path,
+        typer.Option("--out", "-o", help="Output path for generated pytest file"),
+    ] = Path("generated_tests/test_api_generated.py"),
+    mock_llm: Annotated[
+        bool,
+        typer.Option("--mock-llm", help="Use deterministic offline mock LLM"),
+    ] = False,
+    mock_mode: Annotated[
+        str,
+        typer.Option("--mock-mode", help="Mock suite mode: 'full' or 'naive'"),
+    ] = "full",
+) -> None:
+    """Generate negative and boundary pytest+httpx tests from an OpenAPI specification."""
+    settings = get_settings()
+    try:
+        parsed_spec = load_openapi_spec(spec, timeout=settings.http_timeout)
+        client = _resolve_llm_client(settings, mock_llm=mock_llm, mock_mode=mock_mode)
+        generator = TestGenerator(client=client, max_retries=settings.llm_max_retries)
+        result = generator.generate_to_file(parsed_spec, out)
+    except (OpenAPIParseError, TestGenerationError) as exc:
+        console.print(f"[bold red]Generation error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[green]Generated {result.test_count} test functions[/green] "
+        f"using [cyan]{result.model_name}[/cyan] -> [bold]{result.output_path}[/bold]"
+    )
+
+
+@app.command("mutate")
+def mutate_cmd(
+    target: Annotated[
+        list[Path],
+        typer.Option("--target", "-t", help="Target Python file(s) or directory to mutate"),
+    ],
+    tests: Annotated[
+        Path,
+        typer.Option("--tests", help="Path to pytest suite to validate"),
+    ],
+    app_import: Annotated[
+        str,
+        typer.Option("--app", help="ASGI app import string (e.g. demo_app.main:app)"),
+    ] = "demo_app.main:app",
+    project_root: Annotated[
+        Path,
+        typer.Option("--project-root", help="Root directory of the target project"),
+    ] = Path("."),
+    min_score: Annotated[
+        float,
+        typer.Option("--min-score", help="Minimum required Mutation Score (0-100)"),
+    ] = 80.0,
+    timeout: Annotated[
+        int,
+        typer.Option("--timeout", help="Timeout in seconds per mutant test run"),
+    ] = 10,
+    report_dir: Annotated[
+        Path,
+        typer.Option("--report-dir", help="Directory for JSON and Markdown reports"),
+    ] = Path("reports"),
+) -> None:
+    """Run AST mutation testing against an existing API test suite."""
+    if not tests.is_file():
+        console.print(f"[bold red]Test file not found:[/bold red] {tests}")
+        raise typer.Exit(code=1)
+
+    engine = MutationEngine(project_root=project_root)
+    mutants = engine.generate_mutants(target)
+    if not mutants:
+        console.print("[yellow]No AST mutation sites discovered in target files.[/yellow]")
+        raise typer.Exit(code=1)
+
+    runner = MutationRunner(
+        project_root=project_root,
+        app_import=app_import,
+        test_file=tests,
+        timeout_seconds=timeout,
+    )
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TextColumn("{task.completed}/{task.total}"),
+        console=console,
+    ) as progress:
+        task = progress.add_task("Running AST mutants...", total=len(mutants))
+        summary = runner.run_campaign(
+            mutants,
+            on_progress=lambda _: progress.advance(task, 1),
+        )
+
+    report = MutationReport.from_run(
+        summary=summary,
+        target_app=app_import,
+        min_score_threshold=min_score,
+    )
+    render_console_report(report, console=console)
+    json_path, md_path = save_reports(report, report_dir)
+    console.print(f"\nSaved reports: [cyan]{json_path}[/cyan], [cyan]{md_path}[/cyan]")
+
+    if not report.passed_threshold:
+        raise typer.Exit(code=1)
+
+
+@app.command("run")
+def run_pipeline_cmd(
+    spec: Annotated[
+        str,
+        typer.Option("--spec", "-s", help="Path or URL to openapi.json"),
+    ],
+    target: Annotated[
+        list[Path],
+        typer.Option("--target", "-t", help="Target Python file(s) or directory to mutate"),
+    ],
+    app_import: Annotated[
+        str,
+        typer.Option("--app", help="ASGI app import string (e.g. demo_app.main:app)"),
+    ] = "demo_app.main:app",
+    project_root: Annotated[
+        Path,
+        typer.Option("--project-root", help="Root directory of the target project"),
+    ] = Path("."),
+    out: Annotated[
+        Path,
+        typer.Option("--out", "-o", help="Output path for generated pytest file"),
+    ] = Path("generated_tests/test_api_generated.py"),
+    report_dir: Annotated[
+        Path,
+        typer.Option("--report-dir", help="Directory for JSON and Markdown reports"),
+    ] = Path("reports"),
+    min_score: Annotated[
+        float,
+        typer.Option("--min-score", help="Minimum required Mutation Score (0-100)"),
+    ] = 80.0,
+    timeout: Annotated[
+        int,
+        typer.Option("--timeout", help="Timeout in seconds per mutant test run"),
+    ] = 10,
+    mock_llm: Annotated[
+        bool,
+        typer.Option("--mock-llm", help="Use deterministic offline mock LLM"),
+    ] = False,
+    mock_mode: Annotated[
+        str,
+        typer.Option("--mock-mode", help="Mock suite mode: 'full' or 'naive'"),
+    ] = "full",
+) -> None:
+    """Execute full end-to-end pipeline: OpenAPI -> LLM tests -> AST mutation validation."""
+    settings = get_settings()
+    try:
+        parsed_spec = load_openapi_spec(spec, timeout=settings.http_timeout)
+        client = _resolve_llm_client(settings, mock_llm=mock_llm, mock_mode=mock_mode)
+        generator = TestGenerator(client=client, max_retries=settings.llm_max_retries)
+        gen_res = generator.generate_to_file(parsed_spec, out)
+    except (OpenAPIParseError, TestGenerationError) as exc:
+        console.print(f"[bold red]Pipeline generation failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[green]Step 1/2:[/green] Generated {gen_res.test_count} tests "
+        f"({gen_res.model_name}) -> {gen_res.output_path}"
+    )
+
+    engine = MutationEngine(project_root=project_root)
+    mutants = engine.generate_mutants(target)
+    if not mutants:
+        console.print("[yellow]No AST mutation sites discovered in target files.[/yellow]")
+        raise typer.Exit(code=1)
+
+    runner = MutationRunner(
+        project_root=project_root,
+        app_import=app_import,
+        test_file=gen_res.output_path,
+        timeout_seconds=timeout,
+    )
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TextColumn("{task.completed}/{task.total}"),
+        console=console,
+    ) as progress:
+        task = progress.add_task(
+            "Step 2/2: Validating tests against AST mutants...", total=len(mutants)
+        )
+        summary = runner.run_campaign(
+            mutants,
+            on_progress=lambda _: progress.advance(task, 1),
+        )
+
+    report = MutationReport.from_run(
+        summary=summary,
+        target_app=app_import,
+        spec_title=parsed_spec.title,
+        model_used=gen_res.model_name,
+        generated_tests_count=gen_res.test_count,
+        min_score_threshold=min_score,
+    )
+    render_console_report(report, console=console)
+    json_path, md_path = save_reports(report, report_dir)
+    console.print(f"\nSaved reports: [cyan]{json_path}[/cyan], [cyan]{md_path}[/cyan]")
+
+    if not report.passed_threshold:
+        raise typer.Exit(code=1)
+
+
+@app.command("serve")
+def serve_cmd(
+    host: Annotated[str, typer.Option("--host", help="Bind host")] = "0.0.0.0",
+    port: Annotated[int, typer.Option("--port", help="Bind port")] = 8080,
+) -> None:
+    """Start SpecMut as an HTTP microservice."""
+    uvicorn.run("specmut.api:app", host=host, port=port)
