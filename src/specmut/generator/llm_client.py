@@ -43,9 +43,9 @@ import pytest
 BASE_URL = os.getenv("TARGET_BASE_URL", "http://127.0.0.1:8000")
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def client() -> Generator[httpx.Client, None, None]:
-    with httpx.Client(base_url=BASE_URL, timeout=10.0) as http_client:
+    with httpx.Client(base_url=BASE_URL, timeout=10.0, trust_env=False) as http_client:
         yield http_client
 
 
@@ -105,9 +105,9 @@ BASE_URL = os.getenv("TARGET_BASE_URL", "http://127.0.0.1:8000")
 ADMIN_KEY = "super-secret-admin-key"
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def client() -> Generator[httpx.Client, None, None]:
-    with httpx.Client(base_url=BASE_URL, timeout=10.0) as http_client:
+    with httpx.Client(base_url=BASE_URL, timeout=10.0, trust_env=False) as http_client:
         yield http_client
 
 
