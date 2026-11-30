@@ -15,6 +15,7 @@ from specmut.mutator.engine import MutationEngine
 from specmut.mutator.proxy_mutator import ProxyMutationEngine, ProxyMutationRunner
 from specmut.mutator.runner import MutationRunner
 from specmut.openapi.parser import OpenAPIParseError, load_openapi_spec
+from specmut.openapi.models import OpenAPISpec
 from specmut.reporting.formatters import render_console_report, save_reports
 from specmut.reporting.models import MutationReport
 
@@ -270,6 +271,15 @@ def run_pipeline_cmd(
         str,
         typer.Option("--mock-mode", help="Mock suite mode: 'full' or 'naive'"),
     ] = "full",
+    auto_refine: Annotated[
+        int,
+        typer.Option(
+            "--auto-refine",
+            min=0,
+            max=5,
+            help="Max autonomous refinement rounds to kill survived mutants until --min-score passes",
+        ),
+    ] = 0,
 ) -> None:
     """Execute end-to-end pipeline: OpenAPI/Source -> LLM tests -> AST mutation validation."""
     settings = get_settings()
@@ -324,14 +334,74 @@ def run_pipeline_cmd(
             on_progress=lambda _: progress.advance(task, 1),
         )
 
+    tests_count = gen_res.test_count
     report = MutationReport.from_run(
         summary=summary,
         target_app=run_cmd or app_import,
         spec_title=spec_title,
         model_used=gen_res.model_name,
-        generated_tests_count=gen_res.test_count,
+        generated_tests_count=tests_count,
         min_score_threshold=min_score,
     )
+
+    parsed_spec: OpenAPISpec | None = None
+    if spec is not None:
+        parsed_spec = load_openapi_spec(spec, timeout=settings.http_timeout)
+
+    for round_idx in range(1, auto_refine + 1):
+        survived = report.survived_mutants()
+        if report.passed_threshold or not survived or not report.summary.baseline_passed:
+            break
+
+        console.print(
+            f"\n[yellow]Auto-refine round {round_idx}/{auto_refine}:[/yellow] "
+            f"targeting {len(survived)} survived mutant(s)..."
+        )
+        refine_client = _resolve_llm_client(settings, mock_llm=mock_llm, mock_mode="full")
+        refiner = TestRefiner(client=refine_client, max_retries=settings.llm_max_retries)
+        try:
+            ref_res = refiner.refine_file(
+                test_file=gen_res.output_path,
+                survived_mutants=survived,
+                spec=parsed_spec,
+            )
+        except TestRefinementError as exc:
+            console.print(f"[bold red]Auto-refine stopped:[/bold red] {exc}")
+            break
+
+        if ref_res.added_tests_count == 0:
+            console.print("[yellow]No unique tests added; stopping auto-refine.[/yellow]")
+            break
+
+        tests_count = ref_res.total_tests_count
+        console.print(
+            f"[green]Added {ref_res.added_tests_count} test(s)[/green] "
+            f"(total: {tests_count}). Re-running mutation suite..."
+        )
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TextColumn("{task.completed}/{task.total}"),
+            console=console,
+        ) as progress:
+            re_task = progress.add_task(
+                f"Auto-refine {round_idx}: Validating ({workers} workers)...",
+                total=len(mutants),
+            )
+            summary = runner.run_campaign(
+                mutants,
+                on_progress=lambda _: progress.advance(re_task, 1),
+            )
+        report = MutationReport.from_run(
+            summary=summary,
+            target_app=run_cmd or app_import,
+            spec_title=spec_title,
+            model_used=f"{gen_res.model_name}+refine",
+            generated_tests_count=tests_count,
+            min_score_threshold=min_score,
+        )
+
     render_console_report(report, console=console)
     json_path, md_path = save_reports(report, report_dir)
     console.print(f"\nSaved reports: [cyan]{json_path}[/cyan], [cyan]{md_path}[/cyan]")
