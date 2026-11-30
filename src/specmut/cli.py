@@ -323,6 +323,10 @@ def proxy_mutate_cmd(
         int,
         typer.Option("--timeout", help="Timeout in seconds per mutant test run"),
     ] = 10,
+    workers: Annotated[
+        int,
+        typer.Option("--workers", "-w", help="Number of parallel proxy workers"),
+    ] = 4,
     report_dir: Annotated[
         Path,
         typer.Option("--report-dir", help="Directory for JSON and Markdown reports"),
@@ -352,6 +356,7 @@ def proxy_mutate_cmd(
         app_import=app_import,
         run_cmd=run_cmd,
         timeout_seconds=timeout,
+        workers=workers,
     )
 
     with Progress(
@@ -446,7 +451,7 @@ def refine_cmd(
 
 @app.command("serve")
 def serve_cmd(
-    host: Annotated[str, typer.Option("--host", help="Bind host")] = "0.0.0.0",
+    host: Annotated[str, typer.Option("--host", help="Bind host")] = "127.0.0.1",
     port: Annotated[int, typer.Option("--port", help="Bind port")] = 8080,
 ) -> None:
     """Start SpecMut as an HTTP microservice."""

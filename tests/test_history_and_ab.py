@@ -1,9 +1,9 @@
 from pathlib import Path
 
 from fastapi.testclient import TestClient
-from specmut.storage import JobHistoryStore
 
 from specmut.api import app as api_app
+from specmut.storage import JobHistoryStore
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "sample_openapi.json"
 

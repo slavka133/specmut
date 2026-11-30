@@ -1,6 +1,8 @@
 import ast
 import asyncio
 import json
+import threading
+from collections import OrderedDict
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -100,7 +102,50 @@ class JobRecord(BaseModel):
     report: MutationReport | None = None
 
 
-_JOBS: dict[str, JobRecord] = {}
+class _BoundedJobCache:
+    """Thread-safe LRU cache for JobRecord objects that never evicts active runs."""
+
+    def __init__(self, maxsize: int = 32) -> None:
+        self.maxsize = maxsize
+        self._items: OrderedDict[str, JobRecord] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def __contains__(self, job_id: str) -> bool:
+        with self._lock:
+            return job_id in self._items
+
+    def __getitem__(self, job_id: str) -> JobRecord:
+        with self._lock:
+            record = self._items[job_id]
+            self._items.move_to_end(job_id)
+            return record
+
+    def __setitem__(self, job_id: str, record: JobRecord) -> None:
+        with self._lock:
+            self._items[job_id] = record
+            self._items.move_to_end(job_id)
+            self._evict_overflow()
+
+    def get(self, job_id: str) -> JobRecord | None:
+        with self._lock:
+            record = self._items.get(job_id)
+            if record is not None:
+                self._items.move_to_end(job_id)
+            return record
+
+    def pop(self, job_id: str, default: JobRecord | None = None) -> JobRecord | None:
+        with self._lock:
+            return self._items.pop(job_id, default)
+
+    def _evict_overflow(self) -> None:
+        for key in list(self._items.keys()):
+            if len(self._items) <= self.maxsize:
+                break
+            if self._items[key].status != "running":
+                del self._items[key]
+
+
+_JOBS = _BoundedJobCache(maxsize=32)
 _STORE_CACHE: tuple[Path, JobHistoryStore] | None = None
 
 

@@ -10,3 +10,14 @@ reports/
 *.egg-info/
 dist/
 build/
+# Coverage & build artifacts
+.coverage
+.coverage.*
+htmlcov/
+dist/
+
+# Coverage & build artifacts
+.coverage
+.coverage.*
+htmlcov/
+dist/

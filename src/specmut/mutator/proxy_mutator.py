@@ -1,16 +1,18 @@
 import json
 import os
+import queue
 import re
-import shlex
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from collections.abc import AsyncGenerator, Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TextIO
 
 import httpx
 import uvicorn
@@ -20,14 +22,16 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from specmut.mutator.runner import (
+from specmut.mutator.runner import MutantExecutionResult, MutationRunSummary
+from specmut.mutator.sandbox import (
     BaselineFailure,
-    MutantExecutionResult,
     MutantStatus,
-    MutationRunSummary,
-    _find_free_port,
-    _parse_junit_baseline,
-    _wait_for_server,
+    build_uvicorn_command,
+    find_free_port,
+    run_pytest_command,
+    split_command,
+    terminate_process_tree,
+    wait_for_server,
 )
 from specmut.openapi.models import OpenAPISpec
 
@@ -50,6 +54,16 @@ class ProxyMutantSpec(BaseModel):
     operator: ProxyFaultOperator
     description: str
     diff: str
+
+
+@dataclass
+class _ProxyWorkerSlot:
+    proxy_url: str
+    proxy_server: uvicorn.Server
+    proxy_thread: threading.Thread
+    upstream_proc: subprocess.Popen[str] | None = None
+    upstream_log: TextIO | None = None
+    tmp_dir: tempfile.TemporaryDirectory[str] | None = None
 
 
 def _path_template_to_regex(path_template: str) -> str:
@@ -281,28 +295,42 @@ def _create_proxy_asgi_app(upstream_base_url: str) -> Starlette:
     return Starlette(routes=routes, lifespan=lifespan)
 
 
-def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
-        return
-    if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-    else:
-        proc.terminate()
-    try:
-        proc.wait(timeout=3.0)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=2.0)
+def _start_proxy_listener(upstream_url: str) -> tuple[uvicorn.Server, threading.Thread, str] | None:
+    proxy_port = find_free_port()
+    proxy_url = f"http://127.0.0.1:{proxy_port}"
+    proxy_app = _create_proxy_asgi_app(upstream_url)
+    config = uvicorn.Config(proxy_app, host="127.0.0.1", port=proxy_port, log_level="error")
+    proxy_server = uvicorn.Server(config)
+    proxy_thread = threading.Thread(target=proxy_server.run, daemon=True)
+    proxy_thread.start()
+
+    with httpx.Client(trust_env=False, timeout=1.0) as ctrl:
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            try:
+                if ctrl.get(f"{proxy_url}/__specmut_control__/ping").status_code == 200:
+                    return proxy_server, proxy_thread, proxy_url
+            except httpx.HTTPError:
+                time.sleep(0.05)
+
+    proxy_server.should_exit = True
+    proxy_thread.join(timeout=2.0)
+    return None
+
+
+def _close_slot(slot: _ProxyWorkerSlot) -> None:
+    slot.proxy_server.should_exit = True
+    slot.proxy_thread.join(timeout=3.0)
+    if slot.upstream_proc is not None:
+        terminate_process_tree(slot.upstream_proc)
+    if slot.upstream_log is not None:
+        slot.upstream_log.close()
+    if slot.tmp_dir is not None:
+        slot.tmp_dir.cleanup()
 
 
 class ProxyMutationRunner:
-    """Runs pytest suites through a fault-injecting reverse HTTP proxy."""
+    """Runs pytest suites through parallel fault-injecting reverse HTTP proxies."""
 
     def __init__(
         self,
@@ -313,6 +341,7 @@ class ProxyMutationRunner:
         run_cmd: str | None = None,
         health_path: str = "/health",
         timeout_seconds: int = 10,
+        workers: int = 4,
     ) -> None:
         self.test_file = test_file.resolve()
         self.target_url = target_url.rstrip("/") if target_url else None
@@ -321,29 +350,67 @@ class ProxyMutationRunner:
         self.run_cmd = run_cmd
         self.health_path = health_path
         self.timeout_seconds = timeout_seconds
+        self.workers = max(1, workers)
 
     def _build_upstream_command(self, port: int) -> list[str]:
         if self.run_cmd:
-            formatted = self.run_cmd.format(
-                python=sys.executable,
-                app_import=self.app_import,
-                port=port,
-            )
-            parts = shlex.split(formatted, posix=(os.name != "nt"))
-            return [p.strip('"').strip("'") for p in parts]
+            return split_command(self.run_cmd, sys.executable, self.app_import, port=port)
+        return build_uvicorn_command(sys.executable, self.app_import, port)
 
-        return [
-            sys.executable,
-            "-m",
-            "uvicorn",
-            self.app_import,
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--log-level",
-            "error",
-        ]
+    def _create_slot(self) -> _ProxyWorkerSlot | str:
+        upstream_proc: subprocess.Popen[str] | None = None
+        upstream_log: TextIO | None = None
+        tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+
+        if self.target_url:
+            upstream_url = self.target_url
+        else:
+            upstream_port = find_free_port()
+            upstream_url = f"http://127.0.0.1:{upstream_port}"
+            tmp_dir = tempfile.TemporaryDirectory(
+                prefix="specmut_upstream_",
+                ignore_cleanup_errors=True,
+            )
+            log_path = Path(tmp_dir.name) / "upstream.log"
+            upstream_log = log_path.open("w", encoding="utf-8")
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(self.project_root)
+            upstream_proc = subprocess.Popen(
+                self._build_upstream_command(upstream_port),
+                cwd=self.project_root,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=upstream_log,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            if not wait_for_server(upstream_url, self.health_path, upstream_proc):
+                terminate_process_tree(upstream_proc)
+                upstream_log.flush()
+                err_log = log_path.read_text(encoding="utf-8", errors="replace")
+                upstream_log.close()
+                tmp_dir.cleanup()
+                return f"Upstream server failed to start:\n{err_log}"
+
+        started_proxy = _start_proxy_listener(upstream_url)
+        if started_proxy is None:
+            if upstream_proc is not None:
+                terminate_process_tree(upstream_proc)
+            if upstream_log is not None:
+                upstream_log.close()
+            if tmp_dir is not None:
+                tmp_dir.cleanup()
+            return "Fault proxy failed to bind local port"
+
+        proxy_server, proxy_thread, proxy_url = started_proxy
+        return _ProxyWorkerSlot(
+            proxy_url=proxy_url,
+            proxy_server=proxy_server,
+            proxy_thread=proxy_thread,
+            upstream_proc=upstream_proc,
+            upstream_log=upstream_log,
+            tmp_dir=tmp_dir,
+        )
 
     def _run_pytest_against_proxy(
         self,
@@ -359,206 +426,150 @@ class ProxyMutationRunner:
             env["NO_PROXY"] = "127.0.0.1,localhost"
             env["no_proxy"] = "127.0.0.1,localhost"
 
-            pytest_args = [
-                sys.executable,
-                "-m",
-                "pytest",
-                str(self.test_file),
-                "-q",
-                f"--timeout={self.timeout_seconds}",
-            ]
-            if collect_junit:
-                pytest_args.append(f"--junitxml={junit_path}")
-            else:
-                pytest_args.append("-x")
+            return run_pytest_command(
+                test_file=self.test_file,
+                cwd=self.project_root,
+                env=env,
+                timeout_seconds=self.timeout_seconds,
+                junit_path=junit_path,
+                excluded_test_names=excluded_test_names,
+                collect_junit=collect_junit,
+                use_asgi_plugin=False,
+            )
 
-            if excluded_test_names:
-                unique_names = sorted(set(excluded_test_names))
-                expr = "not (" + " or ".join(unique_names) + ")"
-                pytest_args.extend(["-k", expr])
-
-            try:
-                proc = subprocess.run(
-                    pytest_args,
-                    cwd=self.project_root,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=self.timeout_seconds + 8,
+    def _evaluate_with_slot_pool(
+        self,
+        slot_queue: queue.Queue[_ProxyWorkerSlot],
+        mutant: ProxyMutantSpec,
+        excluded_names: list[str],
+    ) -> MutantExecutionResult:
+        slot = slot_queue.get()
+        try:
+            started = time.perf_counter()
+            with httpx.Client(trust_env=False, timeout=2.0) as ctrl:
+                ctrl.post(
+                    f"{slot.proxy_url}/__specmut_control__/set",
+                    json={"mutant": mutant.model_dump()},
                 )
-            except subprocess.TimeoutExpired:
-                return "timeout", f"Pytest exceeded {self.timeout_seconds}s timeout", 0, []
-
-            combined = (proc.stdout + "\n" + proc.stderr).strip()
-            total_cases, failures = _parse_junit_baseline(junit_path) if collect_junit else (0, [])
-            status: MutantStatus = "survived" if proc.returncode == 0 else "killed"
-            return status, combined, total_cases, failures
+            status, out, _, _ = self._run_pytest_against_proxy(
+                slot.proxy_url,
+                excluded_test_names=excluded_names,
+                collect_junit=False,
+            )
+            elapsed = round(time.perf_counter() - started, 3)
+            return MutantExecutionResult(
+                mutant_id=mutant.mutant_id,
+                relative_file=f"{mutant.method} {mutant.path_template}",
+                operator=mutant.operator,
+                description=mutant.description,
+                lineno=0,
+                status=status,
+                duration_sec=elapsed,
+                diff=mutant.diff,
+                output=out,
+            )
+        finally:
+            slot_queue.put(slot)
 
     def run_campaign(
         self,
         mutants: list[ProxyMutantSpec],
         on_progress: Callable[[MutantExecutionResult], None] | None = None,
     ) -> MutationRunSummary:
-        upstream_proc: subprocess.Popen[str] | None = None
-        upstream_log_handle = None
-        tmp_log_dir = tempfile.TemporaryDirectory(
-            prefix="specmut_upstream_",
-            ignore_cleanup_errors=True,
-        )
-
+        slots: list[_ProxyWorkerSlot] = []
         try:
-            if self.target_url:
-                upstream_url = self.target_url
-            else:
-                upstream_port = _find_free_port()
-                upstream_url = f"http://127.0.0.1:{upstream_port}"
-                log_path = Path(tmp_log_dir.name) / "upstream.log"
-                upstream_log_handle = log_path.open("w", encoding="utf-8")
-                env = os.environ.copy()
-                env["PYTHONPATH"] = str(self.project_root)
-                upstream_proc = subprocess.Popen(
-                    self._build_upstream_command(upstream_port),
-                    cwd=self.project_root,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=upstream_log_handle,
-                    stderr=subprocess.STDOUT,
-                    text=True,
+            first_slot = self._create_slot()
+            if isinstance(first_slot, str):
+                return MutationRunSummary(
+                    baseline_passed=False,
+                    baseline_output=first_slot,
+                    total_mutants=len(mutants),
+                    killed=0,
+                    survived=0,
+                    timeout=0,
+                    errors=0,
+                    mutation_score=0.0,
+                    results=[],
                 )
-                if not _wait_for_server(upstream_url, self.health_path, upstream_proc):
-                    upstream_log_handle.flush()
-                    err_log = log_path.read_text(encoding="utf-8", errors="replace")
-                    return MutationRunSummary(
-                        baseline_passed=False,
-                        baseline_output=f"Upstream server failed to start:\n{err_log}",
-                        total_mutants=len(mutants),
-                        killed=0,
-                        survived=0,
-                        timeout=0,
-                        errors=0,
-                        mutation_score=0.0,
-                        results=[],
-                    )
+            slots.append(first_slot)
 
-            proxy_port = _find_free_port()
-            proxy_url = f"http://127.0.0.1:{proxy_port}"
-            proxy_app = _create_proxy_asgi_app(upstream_url)
-            config = uvicorn.Config(
-                proxy_app,
-                host="127.0.0.1",
-                port=proxy_port,
-                log_level="error",
+            with httpx.Client(trust_env=False, timeout=2.0) as ctrl:
+                ctrl.post(f"{first_slot.proxy_url}/__specmut_control__/set", json={"mutant": None})
+            base_status, base_out, total_cases, failures = self._run_pytest_against_proxy(
+                first_slot.proxy_url,
+                collect_junit=True,
             )
-            proxy_server = uvicorn.Server(config)
-            proxy_thread = threading.Thread(target=proxy_server.run, daemon=True)
-            proxy_thread.start()
+            failed_unique = {f.test_name for f in failures}
+            baseline_ok = (
+                base_status not in {"error", "timeout"}
+                and total_cases > 0
+                and len(failed_unique) < total_cases
+            )
+            if not baseline_ok:
+                return MutationRunSummary(
+                    baseline_passed=False,
+                    baseline_output=base_out,
+                    baseline_failures=failures,
+                    total_mutants=len(mutants),
+                    killed=0,
+                    survived=0,
+                    timeout=0,
+                    errors=0,
+                    mutation_score=0.0,
+                    results=[],
+                )
 
-            try:
-                with httpx.Client(trust_env=False, timeout=1.0) as ctrl:
-                    deadline = time.monotonic() + 6.0
-                    ready = False
-                    while time.monotonic() < deadline:
-                        try:
-                            if ctrl.get(f"{proxy_url}/__specmut_control__/ping").status_code == 200:
-                                ready = True
-                                break
-                        except httpx.HTTPError:
-                            time.sleep(0.05)
+            target_workers = min(self.workers, max(1, len(mutants)))
+            for _ in range(target_workers - 1):
+                extra = self._create_slot()
+                if not isinstance(extra, str):
+                    slots.append(extra)
 
-                    if not ready:
-                        return MutationRunSummary(
-                            baseline_passed=False,
-                            baseline_output="Fault proxy failed to bind local port",
-                            total_mutants=len(mutants),
-                            killed=0,
-                            survived=0,
-                            timeout=0,
-                            errors=0,
-                            mutation_score=0.0,
-                            results=[],
-                        )
+            slot_queue: queue.Queue[_ProxyWorkerSlot] = queue.Queue()
+            for slot in slots:
+                slot_queue.put(slot)
 
-                    ctrl.post(f"{proxy_url}/__specmut_control__/set", json={"mutant": None})
-                    base_status, base_out, total_cases, failures = self._run_pytest_against_proxy(
-                        proxy_url,
-                        collect_junit=True,
-                    )
-                    failed_unique = {f.test_name for f in failures}
-                    baseline_ok = (
-                        base_status not in {"error", "timeout"}
-                        and total_cases > 0
-                        and len(failed_unique) < total_cases
-                    )
-                    if not baseline_ok:
-                        return MutationRunSummary(
-                            baseline_passed=False,
-                            baseline_output=base_out,
-                            baseline_failures=failures,
-                            total_mutants=len(mutants),
-                            killed=0,
-                            survived=0,
-                            timeout=0,
-                            errors=0,
-                            mutation_score=0.0,
-                            results=[],
-                        )
+            excluded = [f.test_name for f in failures]
+            ordered_results: dict[str, MutantExecutionResult] = {}
 
-                    excluded = [f.test_name for f in failures]
-                    results: list[MutantExecutionResult] = []
+            with ThreadPoolExecutor(max_workers=len(slots)) as pool:
+                future_map = {
+                    pool.submit(
+                        self._evaluate_with_slot_pool,
+                        slot_queue,
+                        mutant,
+                        excluded,
+                    ): mutant
+                    for mutant in mutants
+                }
+                for future in as_completed(future_map):
+                    res = future.result()
+                    ordered_results[res.mutant_id] = res
+                    if on_progress is not None:
+                        on_progress(res)
 
-                    for mutant in mutants:
-                        started = time.perf_counter()
-                        ctrl.post(
-                            f"{proxy_url}/__specmut_control__/set",
-                            json={"mutant": mutant.model_dump()},
-                        )
-                        status, out, _, _ = self._run_pytest_against_proxy(
-                            proxy_url,
-                            excluded_test_names=excluded,
-                            collect_junit=False,
-                        )
-                        elapsed = round(time.perf_counter() - started, 3)
-                        res = MutantExecutionResult(
-                            mutant_id=mutant.mutant_id,
-                            relative_file=f"{mutant.method} {mutant.path_template}",
-                            operator=mutant.operator,
-                            description=mutant.description,
-                            lineno=0,
-                            status=status,
-                            duration_sec=elapsed,
-                            diff=mutant.diff,
-                            output=out,
-                        )
-                        results.append(res)
-                        if on_progress is not None:
-                            on_progress(res)
+            results = [
+                ordered_results[m.mutant_id] for m in mutants if m.mutant_id in ordered_results
+            ]
+            killed = sum(1 for r in results if r.status in {"killed", "timeout"})
+            survived = sum(1 for r in results if r.status == "survived")
+            timeout = sum(1 for r in results if r.status == "timeout")
+            errors = sum(1 for r in results if r.status == "error")
+            valid = len(results) - errors
+            score = round((killed / valid) * 100.0, 2) if valid > 0 else 0.0
 
-                    killed = sum(1 for r in results if r.status in {"killed", "timeout"})
-                    survived = sum(1 for r in results if r.status == "survived")
-                    timeout = sum(1 for r in results if r.status == "timeout")
-                    errors = sum(1 for r in results if r.status == "error")
-                    valid = len(results) - errors
-                    score = round((killed / valid) * 100.0, 2) if valid > 0 else 0.0
-
-                    return MutationRunSummary(
-                        baseline_passed=True,
-                        baseline_output=base_out,
-                        baseline_failures=failures,
-                        total_mutants=len(results),
-                        killed=killed,
-                        survived=survived,
-                        timeout=timeout,
-                        errors=errors,
-                        mutation_score=score,
-                        results=results,
-                    )
-            finally:
-                proxy_server.should_exit = True
-                proxy_thread.join(timeout=3.0)
+            return MutationRunSummary(
+                baseline_passed=True,
+                baseline_output=base_out,
+                baseline_failures=failures,
+                total_mutants=len(results),
+                killed=killed,
+                survived=survived,
+                timeout=timeout,
+                errors=errors,
+                mutation_score=score,
+                results=results,
+            )
         finally:
-            if upstream_proc is not None:
-                _terminate_process_tree(upstream_proc)
-            if upstream_log_handle is not None:
-                upstream_log_handle.close()
-            tmp_log_dir.cleanup()
+            for slot in slots:
+                _close_slot(slot)

@@ -1,23 +1,12 @@
 import ast
-import re
 from pathlib import Path
 
 from pydantic import BaseModel
 
 from specmut.generator.llm_client import LLMClient
+from specmut.generator.sanitizer import CodeSanitizationError, parse_and_validate_ast
 from specmut.mutator.runner import MutantExecutionResult
 from specmut.openapi.models import OpenAPISpec
-
-FORBIDDEN_CALLS = {
-    ("os", "system"),
-    ("os", "popen"),
-    ("os", "remove"),
-    ("os", "unlink"),
-    ("shutil", "rmtree"),
-    ("subprocess", "run"),
-    ("subprocess", "Popen"),
-    ("subprocess", "call"),
-}
 
 
 class TestRefinementError(Exception):
@@ -31,29 +20,6 @@ class RefinementResult(BaseModel):
     new_code_block: str
     merged_code: str
     output_path: Path | None = None
-
-
-def _strip_markdown_fences(raw: str) -> str:
-    text = raw.strip()
-    fence_match = re.search(r"```(?:python)?\s*\n(.*?)```", text, flags=re.DOTALL)
-    if fence_match:
-        return fence_match.group(1).strip()
-    return text
-
-
-def _validate_ast_safety(tree: ast.Module) -> None:
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id in {"eval", "exec", "__import__"}:
-                raise TestRefinementError(f"Forbidden builtin call: {node.func.id}")
-            if (
-                isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and (node.func.value.id, node.func.attr) in FORBIDDEN_CALLS
-            ):
-                raise TestRefinementError(
-                    f"Forbidden system call: {node.func.value.id}.{node.func.attr}"
-                )
 
 
 def _build_refinement_prompts(
@@ -75,13 +41,14 @@ def _build_refinement_prompts(
         "the mutated behavior causes the test to fail."
     )
 
-    mutant_blocks: list[str] = []
-    for m in survived_mutants:
-        mutant_blocks.append(
+    mutant_blocks = [
+        (
             f"### Mutant {m.mutant_id} ({m.relative_file}:{m.lineno}) — [{m.operator}]\n"
             f"Description: {m.description}\n"
             f"Diff:\n{m.diff}"
         )
+        for m in survived_mutants
+    ]
 
     spec_header = f"OpenAPI Specification Title: {spec.title}\n" if spec is not None else ""
     user_prompt = (
@@ -93,6 +60,27 @@ def _build_refinement_prompts(
         + "\n\nWrite new `def test_...` functions that fail when these mutations are applied."
     )
     return system_prompt, user_prompt
+
+
+def _extract_new_test_nodes(
+    candidate_tree: ast.Module,
+    existing_funcs: set[str],
+) -> tuple[list[ast.stmt], int]:
+    new_nodes: list[ast.stmt] = []
+    added_tests = 0
+    seen_new_names: set[str] = set()
+
+    for node in candidate_tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if node.name in existing_funcs or node.name in seen_new_names:
+            continue
+        seen_new_names.add(node.name)
+        new_nodes.append(node)
+        if node.name.startswith("test_"):
+            added_tests += 1
+
+    return new_nodes, added_tests
 
 
 class TestRefiner:
@@ -132,12 +120,9 @@ class TestRefiner:
 
         for _attempt in range(self.max_retries + 1):
             raw_output = self.client.generate(sys_prompt, user_prompt)
-            candidate_code = _strip_markdown_fences(raw_output)
-
             try:
-                candidate_tree = ast.parse(candidate_code)
-                _validate_ast_safety(candidate_tree)
-            except (SyntaxError, TestRefinementError) as exc:
+                _, candidate_tree, _ = parse_and_validate_ast(raw_output, require_tests=False)
+            except CodeSanitizationError as exc:
                 last_error = str(exc)
                 user_prompt = (
                     f"{base_user_prompt}\n\n"
@@ -146,19 +131,7 @@ class TestRefiner:
                 )
                 continue
 
-            new_nodes: list[ast.stmt] = []
-            added_tests = 0
-            seen_new_names: set[str] = set()
-
-            for node in candidate_tree.body:
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    if node.name in existing_funcs or node.name in seen_new_names:
-                        continue
-                    seen_new_names.add(node.name)
-                    new_nodes.append(node)
-                    if node.name.startswith("test_"):
-                        added_tests += 1
-
+            new_nodes, added_tests = _extract_new_test_nodes(candidate_tree, existing_funcs)
             if added_tests == 0:
                 last_error = "LLM did not produce any new unique `test_*` functions."
                 user_prompt = (
