@@ -54,6 +54,14 @@
           </svg>
         </button>
 
+        <button type="button" class="btn btn-secondary" id="historyBtn">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10" />
+            <polyline points="12 6 12 12 16 14" />
+          </svg>
+          <span data-i18n="btnHistory">История</span>
+        </button>
+
         <button type="button" class="btn btn-secondary" id="viewTestsBtn" disabled>
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="16 18 22 12 16 6" />
@@ -309,6 +317,16 @@
                       placeholder="{python} -m uvicorn {app_import} --port {port}"
                     />
                   </div>
+
+                  <div class="field-group">
+                    <label class="field-label" for="buildCmd" data-i18n="lblBuildCmd">Команда сборки (опционально)</label>
+                    <input
+                      type="text"
+                      id="buildCmd"
+                      class="text-input mono"
+                      placeholder="cmake --build build"
+                    />
+                  </div>
                 </div>
               </div>
             </div>
@@ -339,6 +357,45 @@
           <div class="progress-track">
             <div class="progress-fill" id="progressFill" style="width: 0%"></div>
           </div>
+        </section>
+
+        <section class="panel ab-panel" id="abComparisonCard" hidden>
+          <div class="ab-head">
+            <div class="ab-title-wrap">
+              <span class="ab-tag" data-i18n="abBadge">A/B СРАВНЕНИЕ</span>
+              <span class="ab-subtitle mono" id="abJobPair"></span>
+            </div>
+            <button type="button" class="icon-close-btn" id="closeAbBtn" aria-label="Скрыть сравнение">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+          </div>
+          <div class="ab-metrics">
+            <div class="ab-metric-box">
+              <span class="kpi-label" data-i18n="abBefore">До доработки</span>
+              <span class="ab-num mono" id="abBeforeScore">0%</span>
+              <span class="kpi-hint" id="abBeforeTests">0 тестов</span>
+            </div>
+            <div class="ab-arrow" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <line x1="5" y1="12" x2="19" y2="12" />
+                <polyline points="12 5 19 12 12 19" />
+              </svg>
+            </div>
+            <div class="ab-metric-box">
+              <span class="kpi-label" data-i18n="abAfter">После доработки</span>
+              <span class="ab-num mono" id="abAfterScore">0%</span>
+              <span class="kpi-hint" id="abAfterTests">0 тестов</span>
+            </div>
+            <div class="ab-delta-box">
+              <span class="kpi-label" data-i18n="abDelta">Прирост Score</span>
+              <span class="ab-delta-pill mono" id="abDeltaPill">+0.00%</span>
+              <span class="kpi-hint" id="abKilledSummary"></span>
+            </div>
+          </div>
+          <div class="ab-chips" id="abNewlyKilledList"></div>
         </section>
 
         <section class="kpi-grid">
@@ -487,6 +544,13 @@
           <span class="panel-subtitle mono" id="modalSubtitle">test_api_generated.py</span>
         </div>
         <div class="modal-actions">
+          <button type="button" class="btn btn-primary btn-compact" id="rerunCompareBtn" hidden>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+              <polyline points="23 4 23 10 17 10" />
+              <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+            </svg>
+            <span data-i18n="btnRerunCompare">Проверить прирост (A/B)</span>
+          </button>
           <button type="button" class="btn btn-secondary" id="copyCodeBtn">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
@@ -504,6 +568,32 @@
       </div>
       <div class="modal-body">
         <pre class="code-viewer mono" id="generatedCodeBlock"></pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- History & A/B Comparison Modal -->
+  <div class="modal-backdrop" id="historyModal" aria-hidden="true">
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="historyModalTitle">
+      <div class="modal-header">
+        <div>
+          <h3 class="modal-title" id="historyModalTitle" data-i18n="historyTitle">История проверок (SQLite)</h3>
+          <span class="panel-subtitle" data-i18n="historySubtitle">Выберите один запуск для просмотра или два для A/B сравнения</span>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-primary btn-compact" id="compareSelectedBtn" disabled>
+            <span data-i18n="btnCompareTwo">Сравнить (A/B)</span>
+          </button>
+          <button type="button" class="icon-close-btn" id="closeHistoryBtn" aria-label="Закрыть историю">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="history-list" id="historyList"></div>
       </div>
     </div>
   </div>

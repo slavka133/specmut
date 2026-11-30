@@ -29,6 +29,7 @@ IGNORE_PATTERNS = shutil.ignore_patterns(
     "node_modules",
     "generated_tests",
     "reports",
+    "*.db",
 )
 
 

@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     default_workers: int = 4
     default_output_dir: Path = Path("generated_tests")
     default_reports_dir: Path = Path("reports")
+    history_db_path: Path = Path("reports/specmut_history.db")
 
 
 def get_settings() -> Settings:

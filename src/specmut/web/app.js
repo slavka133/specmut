@@ -66,6 +66,18 @@
       errSpecRequired: "Укажите URL или путь к openapi.json",
       errTargetRequired: "Укажите хотя бы один файл или папку",
       maxMutantsPlaceholder: "Все",
+      btnHistory: "История",
+      lblBuildCmd: "Команда сборки (опционально)",
+      btnRerunCompare: "Проверить прирост (A/B)",
+      historyTitle: "История проверок (SQLite)",
+      historySubtitle: "Выберите один запуск для просмотра или два для A/B сравнения",
+      btnCompareTwo: "Сравнить (A/B)",
+      btnLoadRun: "Открыть",
+      abBadge: "A/B СРАВНЕНИЕ",
+      abBefore: "До доработки",
+      abAfter: "После доработки",
+      abDelta: "Прирост Score",
+      historyEmpty: "История проверок пока пуста.",
     },
     en: {
       brandSubtitle: "OpenAPI Test Generator & AST Mutator",
@@ -133,6 +145,18 @@
       errSpecRequired: "OpenAPI spec URL or file path is required",
       errTargetRequired: "Provide at least one target file or folder",
       maxMutantsPlaceholder: "All",
+      btnHistory: "History",
+      lblBuildCmd: "Build Command (Optional)",
+      btnRerunCompare: "Re-run & Compare (A/B)",
+      historyTitle: "Run History (SQLite)",
+      historySubtitle: "Load a previous run or pick two runs for A/B comparison",
+      btnCompareTwo: "Compare (A/B)",
+      btnLoadRun: "Load",
+      abBadge: "A/B COMPARISON",
+      abBefore: "Before Refinement",
+      abAfter: "After Refinement",
+      abDelta: "Score Delta",
+      historyEmpty: "No saved runs in history yet.",
     },
   };
 
@@ -675,6 +699,10 @@
     $("copyMarkdownBtn").disabled = !job.markdown_report;
     const hasSurvived = (s.results || []).some((m) => m.status === "survived");
     $("refineAllBtn").hidden = !hasSurvived;
+    $("rerunCompareBtn").hidden = true;
+    if (job.parent_job_id && job.status === "completed") {
+      fetchAndRenderAB(job.parent_job_id, job.job_id);
+    }
   }
 
   function validateForm() {
@@ -762,6 +790,8 @@
       llm_model: isLiveLlm && $("llmModel").value.trim() ? $("llmModel").value.trim() : null,
       llm_api_key: isLiveLlm && $("llmApiKey").value.trim() ? $("llmApiKey").value.trim() : null,
       sync: false,
+      run_cmd: $("runCmd").value.trim() || null,
+      build_cmd: $("buildCmd").value.trim() || null,
     };
 
     try {
@@ -911,6 +941,7 @@
         $("generatedCodeBlock").textContent = data.generated_code;
         $("modalSubtitle").textContent = `${state.currentJob.job_id}.py`;
         $("testsModal").classList.add("open");
+        $("rerunCompareBtn").hidden = false;
       } catch (err) {
         showToast(`${t("toastJobFailed")}: ${err.message}`);
       } finally {
@@ -930,4 +961,161 @@
   }
 
   initInteractions();
+
+  async function fetchAndRenderAB(baseId, targetId) {
+    try {
+      const resp = await fetch(`/jobs/compare/${baseId}/${targetId}`);
+      if (!resp.ok) return;
+      const ab = await resp.json();
+      $("abJobPair").textContent = `${ab.base_job_id} -> ${ab.target_job_id}`;
+      $("abBeforeScore").textContent = `${ab.before_score.toFixed(2)}%`;
+      $("abAfterScore").textContent = `${ab.after_score.toFixed(2)}%`;
+      $("abBeforeTests").textContent =
+        state.lang === "ru" ? `${ab.before_tests} тестов` : `${ab.before_tests} tests`;
+      $("abAfterTests").textContent =
+        state.lang === "ru" ? `${ab.after_tests} тестов` : `${ab.after_tests} tests`;
+
+      const sign = ab.delta_score > 0 ? "+" : "";
+      const pill = $("abDeltaPill");
+      pill.textContent = `${sign}${ab.delta_score.toFixed(2)}%`;
+      pill.classList.toggle("negative", ab.delta_score < 0);
+
+      $("abKilledSummary").textContent =
+        state.lang === "ru"
+          ? `Добито мутантов: ${ab.newly_killed_ids.length}`
+          : `Newly killed: ${ab.newly_killed_ids.length}`;
+
+      const chips = $("abNewlyKilledList");
+      chips.innerHTML = ab.newly_killed_ids
+        .map((id) => `<span class="ab-chip">+ ${escapeHtml(id)}</span>`)
+        .join("");
+
+      $("abComparisonCard").hidden = false;
+    } catch {
+      // Ignore comparison fetch error
+    }
+  }
+
+  $("closeAbBtn").addEventListener("click", () => {
+    $("abComparisonCard").hidden = true;
+  });
+
+  $("rerunCompareBtn").addEventListener("click", async () => {
+    if (!state.currentJob) return;
+    const parentId = state.currentJob.job_id;
+    $("testsModal").classList.remove("open");
+    $("rerunCompareBtn").hidden = true;
+
+    state.mutants = [];
+    renderMutantFeed();
+    $("runBtn").disabled = true;
+    $("stageBadge").className = "stage-badge running";
+    $("stageBadge").textContent = t("stageRunning");
+    $("stageText").textContent =
+      state.lang === "ru"
+        ? "Повторный прогон мутантов на обновлённых тестах..."
+        : "Re-running mutants against refined test suite...";
+
+    state.startedAt = performance.now();
+    clearInterval(state.timerInterval);
+    state.timerInterval = setInterval(() => {
+      const sec = (performance.now() - state.startedAt) / 1000;
+      $("elapsedTimer").textContent = `${sec.toFixed(1)}s`;
+    }, 100);
+
+    try {
+      const resp = await fetch(`/jobs/${parentId}/rerun`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sync: false }),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const newJob = await resp.json();
+      subscribeToJobStream(newJob.job_id);
+    } catch (err) {
+      clearInterval(state.timerInterval);
+      $("runBtn").disabled = false;
+      showToast(`${t("toastJobFailed")}: ${err.message}`);
+    }
+  });
+
+  const selectedHistoryIds = new Set();
+
+  async function openHistoryModal() {
+    selectedHistoryIds.clear();
+    $("compareSelectedBtn").disabled = true;
+    $("historyModal").classList.add("open");
+    const list = $("historyList");
+
+    try {
+      const resp = await fetch("/jobs");
+      const items = await resp.json();
+      if (!items.length) {
+        list.innerHTML = `<div class="empty-state compact">${escapeHtml(t("historyEmpty"))}</div>`;
+        return;
+      }
+      list.innerHTML = items
+        .map(
+          (item) => `
+          <div class="history-row">
+            <div class="history-left">
+              <input type="checkbox" class="history-check" data-hist-check="${escapeHtml(item.job_id)}" />
+              <div class="history-info">
+                <div class="history-top">
+                  <span class="mutant-id mono">${escapeHtml(item.job_id)}</span>
+                  <span class="status-pill ${item.passed_threshold ? "killed" : "survived"}">
+                    ${item.mutation_score.toFixed(1)}%
+                  </span>
+                  <span class="op-tag mono">${escapeHtml(item.model_used)}</span>
+                  ${item.parent_job_id ? `<span class="op-tag mono">from ${escapeHtml(item.parent_job_id)}</span>` : ""}
+                </div>
+                <span class="kpi-hint">${escapeHtml(item.spec_title)} • ${escapeHtml(item.created_at.slice(0, 19).replace("T", " "))}</span>
+              </div>
+            </div>
+            <div class="history-right">
+              <button type="button" class="btn btn-secondary btn-compact" data-load-job="${escapeHtml(item.job_id)}">
+                ${escapeHtml(t("btnLoadRun"))}
+              </button>
+            </div>
+          </div>
+        `
+        )
+        .join("");
+    } catch {
+      list.innerHTML = `<div class="empty-state compact">${escapeHtml(t("historyEmpty"))}</div>`;
+    }
+  }
+
+  $("historyBtn").addEventListener("click", openHistoryModal);
+  $("closeHistoryBtn").addEventListener("click", () => $("historyModal").classList.remove("open"));
+  $("historyModal").addEventListener("click", (e) => {
+    if (e.target === $("historyModal")) $("historyModal").classList.remove("open");
+  });
+
+  $("historyList").addEventListener("change", (e) => {
+    const cb = e.target.closest("[data-hist-check]");
+    if (!cb) return;
+    const id = cb.dataset.histCheck;
+    if (cb.checked) selectedHistoryIds.add(id);
+    else selectedHistoryIds.delete(id);
+    $("compareSelectedBtn").disabled = selectedHistoryIds.size !== 2;
+  });
+
+  $("historyList").addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-load-job]");
+    if (!btn) return;
+    const resp = await fetch(`/jobs/${btn.dataset.loadJob}`);
+    if (!resp.ok) return;
+    const job = await resp.json();
+    $("historyModal").classList.remove("open");
+    $("abComparisonCard").hidden = true;
+    applyCompletedJob(job);
+  });
+
+  $("compareSelectedBtn").addEventListener("click", async () => {
+    if (selectedHistoryIds.size !== 2) return;
+    const [firstId, secondId] = Array.from(selectedHistoryIds);
+    $("historyModal").classList.remove("open");
+    await fetchAndRenderAB(secondId, firstId);
+  });
 })();
