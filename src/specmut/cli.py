@@ -11,11 +11,11 @@ from specmut.generator.llm_client import LLMClient, MockLLMClient, OpenAICompati
 from specmut.generator.refiner import TestRefinementError, TestRefiner
 from specmut.generator.source_analyzer import SourceAnalysisError, analyze_source_targets
 from specmut.generator.test_generator import GenerationResult, TestGenerationError, TestGenerator
-from specmut.mutator.engine import MutationEngine
+from specmut.mutator.engine import MutantSpec, MutationEngine
 from specmut.mutator.proxy_mutator import ProxyMutationEngine, ProxyMutationRunner
-from specmut.mutator.runner import MutationRunner
-from specmut.openapi.parser import OpenAPIParseError, load_openapi_spec
+from specmut.mutator.runner import MutationRunner, MutationRunSummary
 from specmut.openapi.models import OpenAPISpec
+from specmut.openapi.parser import OpenAPIParseError, load_openapi_spec
 from specmut.reporting.formatters import render_console_report, save_reports
 from specmut.reporting.models import MutationReport
 
@@ -58,6 +58,25 @@ def _generate_tests_for_cli(
         raise SourceAnalysisError("Provide either --spec or at least one --target source path.")
     bundle = analyze_source_targets(target, project_root=project_root)
     return generator.generate_from_sources_to_file(bundle, out), bundle.title
+
+
+def _execute_mutation_campaign(
+    runner: MutationRunner,
+    mutants: list[MutantSpec],
+    description: str,
+) -> MutationRunSummary:
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TextColumn("{task.completed}/{task.total}"),
+        console=console,
+    ) as progress:
+        task = progress.add_task(description, total=len(mutants))
+        return runner.run_campaign(
+            mutants,
+            on_progress=lambda _: progress.advance(task, 1),
+        )
 
 
 @app.command("generate")
@@ -277,7 +296,7 @@ def run_pipeline_cmd(
             "--auto-refine",
             min=0,
             max=5,
-            help="Max autonomous refinement rounds to kill survived mutants until --min-score passes",
+            help="Max autonomous refinement rounds until --min-score passes",
         ),
     ] = 0,
 ) -> None:
@@ -318,21 +337,11 @@ def run_pipeline_cmd(
         build_cmd=build_cmd,
     )
 
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(),
-        TextColumn("{task.completed}/{task.total}"),
-        console=console,
-    ) as progress:
-        task = progress.add_task(
-            f"Step 2/2: Validating tests ({workers} workers)...",
-            total=len(mutants),
-        )
-        summary = runner.run_campaign(
-            mutants,
-            on_progress=lambda _: progress.advance(task, 1),
-        )
+    summary = _execute_mutation_campaign(
+        runner,
+        mutants,
+        f"Step 2/2: Validating tests ({workers} workers)...",
+    )
 
     tests_count = gen_res.test_count
     report = MutationReport.from_run(
@@ -378,21 +387,11 @@ def run_pipeline_cmd(
             f"[green]Added {ref_res.added_tests_count} test(s)[/green] "
             f"(total: {tests_count}). Re-running mutation suite..."
         )
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            TextColumn("{task.completed}/{task.total}"),
-            console=console,
-        ) as progress:
-            re_task = progress.add_task(
-                f"Auto-refine {round_idx}: Validating ({workers} workers)...",
-                total=len(mutants),
-            )
-            summary = runner.run_campaign(
-                mutants,
-                on_progress=lambda _: progress.advance(re_task, 1),
-            )
+        summary = _execute_mutation_campaign(
+            runner,
+            mutants,
+            f"Auto-refine {round_idx}: Validating ({workers} workers)...",
+        )
         report = MutationReport.from_run(
             summary=summary,
             target_app=run_cmd or app_import,
