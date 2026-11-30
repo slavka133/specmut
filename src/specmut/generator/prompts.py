@@ -21,6 +21,28 @@ STRICT RULES:
 7. Never use `subprocess`, `os.system`, `shutil`, `eval`, or `exec`.
 """
 
+SOURCE_SYSTEM_PROMPT = """You are a senior QA automation and backend security engineer.
+Your task is to analyze the provided backend application source code (FastAPI, Flask, Django,
+Express/Node.js, etc.) and generate a self-contained `pytest` + `httpx` E2E test suite
+that kills boundary, boolean, arithmetic, and HTTP status-code mutations.
+
+STRICT RULES:
+1. Output ONLY valid Python code. Do not include markdown explanations before or after the code.
+2. Read the target base URL from `os.getenv("TARGET_BASE_URL", "http://127.0.0.1:8000")`.
+3. Provide a module- or function-scoped `httpx.Client(base_url=BASE_URL, timeout=10.0)`.
+4. Add an `autouse=True` fixture that attempts `client.post("/_test/reset")` and ignores 404/405.
+5. Inspect the exact request format expected by each route in the source code:
+   - For JSON APIs (`request.json`, `request.get_json()`, Pydantic models), send `json={...}`.
+   - For HTML form / session apps (`request.form`, Flask `session`, `redirect(...)`), send
+     form-encoded `data={...}`, keep session cookies in `httpx.Client`, and assert redirect status
+     codes (`302` / `303` with `follow_redirects=False`) or rendered HTML markers.
+6. Target every branch (`<`, `<=`, `>`, `>=`, `==`, `!=`, `and`/`or`, `not`), arithmetic
+   calculation, auth/session guard (`401`/`403`/`302`), and error status (`400`, `404`, `409`).
+7. Use unique usernames/emails/IDs (e.g. via `uuid.uuid4().hex[:8]`) so tests do not collide
+   if the target database persists across requests.
+8. Never use `subprocess`, `os.system`, `shutil`, `eval`, or `exec`.
+"""
+
 
 def build_generation_prompt(spec: OpenAPISpec) -> str:
     return (
@@ -28,6 +50,14 @@ def build_generation_prompt(spec: OpenAPISpec) -> str:
         "Focus heavily on boundary conditions, negative validation cases, "
         "and error status codes.\n\n"
         f"{spec.to_prompt_context()}\n"
+    )
+
+
+def build_source_generation_prompt(source_context: str) -> str:
+    return (
+        "Analyze the application source code below and generate a thorough pytest + httpx "
+        "integration test suite covering all routes, branches, validations, and error paths.\n\n"
+        f"{source_context}\n"
     )
 
 

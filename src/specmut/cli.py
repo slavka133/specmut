@@ -9,7 +9,8 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
 from specmut.config import Settings, get_settings
 from specmut.generator.llm_client import LLMClient, MockLLMClient, OpenAICompatibleClient
 from specmut.generator.refiner import TestRefinementError, TestRefiner
-from specmut.generator.test_generator import TestGenerationError, TestGenerator
+from specmut.generator.source_analyzer import SourceAnalysisError, analyze_source_targets
+from specmut.generator.test_generator import GenerationResult, TestGenerationError, TestGenerator
 from specmut.mutator.engine import MutationEngine
 from specmut.mutator.proxy_mutator import ProxyMutationEngine, ProxyMutationRunner
 from specmut.mutator.runner import MutationRunner
@@ -38,12 +39,48 @@ def _resolve_llm_client(settings: Settings, mock_llm: bool, mock_mode: str) -> L
     )
 
 
+def _generate_tests_for_cli(
+    settings: Settings,
+    spec: str | None,
+    target: list[Path] | None,
+    project_root: Path | None,
+    out: Path,
+    mock_llm: bool,
+    mock_mode: str,
+) -> tuple[GenerationResult, str]:
+    client = _resolve_llm_client(settings, mock_llm=mock_llm, mock_mode=mock_mode)
+    generator = TestGenerator(client=client, max_retries=settings.llm_max_retries)
+    if spec is not None:
+        parsed_spec = load_openapi_spec(spec, timeout=settings.http_timeout)
+        return generator.generate_to_file(parsed_spec, out), parsed_spec.title
+    if not target:
+        raise SourceAnalysisError("Provide either --spec or at least one --target source path.")
+    bundle = analyze_source_targets(target, project_root=project_root)
+    return generator.generate_from_sources_to_file(bundle, out), bundle.title
+
+
 @app.command("generate")
 def generate_cmd(
     spec: Annotated[
-        str,
-        typer.Option("--spec", "-s", help="Path or URL to openapi.json"),
-    ],
+        str | None,
+        typer.Option(
+            "--spec",
+            "-s",
+            help="Path or URL to openapi.json (optional if --target is provided)",
+        ),
+    ] = None,
+    target: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--target",
+            "-t",
+            help="Target source file(s) or folder for code-first generation without OpenAPI",
+        ),
+    ] = None,
+    project_root: Annotated[
+        Path | None,
+        typer.Option("--project-root", help="Optional root directory of the target project"),
+    ] = None,
     out: Annotated[
         Path,
         typer.Option("--out", "-o", help="Output path for generated pytest file"),
@@ -57,14 +94,19 @@ def generate_cmd(
         typer.Option("--mock-mode", help="Mock suite mode: 'full' or 'naive'"),
     ] = "full",
 ) -> None:
-    """Generate negative and boundary pytest+httpx tests from an OpenAPI specification."""
+    """Generate negative and boundary pytest+httpx tests from OpenAPI or source code."""
     settings = get_settings()
     try:
-        parsed_spec = load_openapi_spec(spec, timeout=settings.http_timeout)
-        client = _resolve_llm_client(settings, mock_llm=mock_llm, mock_mode=mock_mode)
-        generator = TestGenerator(client=client, max_retries=settings.llm_max_retries)
-        result = generator.generate_to_file(parsed_spec, out)
-    except (OpenAPIParseError, TestGenerationError) as exc:
+        result, _ = _generate_tests_for_cli(
+            settings=settings,
+            spec=spec,
+            target=target,
+            project_root=project_root,
+            out=out,
+            mock_llm=mock_llm,
+            mock_mode=mock_mode,
+        )
+    except (OpenAPIParseError, SourceAnalysisError, TestGenerationError) as exc:
         console.print(f"[bold red]Generation error:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
 
@@ -169,14 +211,18 @@ def mutate_cmd(
 
 @app.command("run")
 def run_pipeline_cmd(
-    spec: Annotated[
-        str,
-        typer.Option("--spec", "-s", help="Path or URL to openapi.json"),
-    ],
     target: Annotated[
         list[Path],
-        typer.Option("--target", "-t", help="Target Python file(s) or directory to mutate"),
+        typer.Option("--target", "-t", help="Target source file(s) or directory to mutate"),
     ],
+    spec: Annotated[
+        str | None,
+        typer.Option(
+            "--spec",
+            "-s",
+            help="Path or URL to openapi.json (optional; infers routes from --target if omitted)",
+        ),
+    ] = None,
     app_import: Annotated[
         str,
         typer.Option("--app", help="ASGI app import string (e.g. demo_app.main:app)"),
@@ -225,14 +271,19 @@ def run_pipeline_cmd(
         typer.Option("--mock-mode", help="Mock suite mode: 'full' or 'naive'"),
     ] = "full",
 ) -> None:
-    """Execute full end-to-end pipeline: OpenAPI -> LLM tests -> AST mutation validation."""
+    """Execute end-to-end pipeline: OpenAPI/Source -> LLM tests -> AST mutation validation."""
     settings = get_settings()
     try:
-        parsed_spec = load_openapi_spec(spec, timeout=settings.http_timeout)
-        client = _resolve_llm_client(settings, mock_llm=mock_llm, mock_mode=mock_mode)
-        generator = TestGenerator(client=client, max_retries=settings.llm_max_retries)
-        gen_res = generator.generate_to_file(parsed_spec, out)
-    except (OpenAPIParseError, TestGenerationError) as exc:
+        gen_res, spec_title = _generate_tests_for_cli(
+            settings=settings,
+            spec=spec,
+            target=target,
+            project_root=project_root,
+            out=out,
+            mock_llm=mock_llm,
+            mock_mode=mock_mode,
+        )
+    except (OpenAPIParseError, SourceAnalysisError, TestGenerationError) as exc:
         console.print(f"[bold red]Pipeline generation failed:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
 
@@ -276,7 +327,7 @@ def run_pipeline_cmd(
     report = MutationReport.from_run(
         summary=summary,
         target_app=run_cmd or app_import,
-        spec_title=parsed_spec.title,
+        spec_title=spec_title,
         model_used=gen_res.model_name,
         generated_tests_count=gen_res.test_count,
         min_score_threshold=min_score,
@@ -291,14 +342,22 @@ def run_pipeline_cmd(
 
 @app.command("proxy-mutate")
 def proxy_mutate_cmd(
-    spec: Annotated[
-        str,
-        typer.Option("--spec", "-s", help="Path or URL to openapi.json"),
-    ],
     tests: Annotated[
         Path,
         typer.Option("--tests", help="Path to pytest suite to validate"),
     ],
+    spec: Annotated[
+        str | None,
+        typer.Option(
+            "--spec",
+            "-s",
+            help="Path or URL to openapi.json (optional if --target is provided)",
+        ),
+    ] = None,
+    target: Annotated[
+        list[Path] | None,
+        typer.Option("--target", "-t", help="Optional target source file(s) to infer routes from"),
+    ] = None,
     target_url: Annotated[
         str | None,
         typer.Option("--target-url", help="Base URL of an already running API (Go/Node/Java/etc.)"),
@@ -339,9 +398,14 @@ def proxy_mutate_cmd(
 
     settings = get_settings()
     try:
-        parsed_spec = load_openapi_spec(spec, timeout=settings.http_timeout)
-    except OpenAPIParseError as exc:
-        console.print(f"[bold red]OpenAPI error:[/bold red] {exc}")
+        if spec is not None:
+            parsed_spec = load_openapi_spec(spec, timeout=settings.http_timeout)
+        elif target:
+            parsed_spec = analyze_source_targets(target, project_root=project_root).inferred_spec
+        else:
+            raise SourceAnalysisError("Provide either --spec or --target for route discovery.")
+    except (OpenAPIParseError, SourceAnalysisError) as exc:
+        console.print(f"[bold red]Specification error:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
 
     mutants = ProxyMutationEngine().generate_mutants(parsed_spec)

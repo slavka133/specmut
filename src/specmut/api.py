@@ -15,9 +15,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from specmut import __version__
-from specmut.config import get_settings
+from specmut.config import Settings, get_settings
 from specmut.generator.llm_client import LLMClient, MockLLMClient, OpenAICompatibleClient
 from specmut.generator.refiner import TestRefinementError, TestRefiner
+from specmut.generator.source_analyzer import SourceAnalysisError, analyze_source_targets
 from specmut.generator.test_generator import TestGenerationError, TestGenerator
 from specmut.mutator.engine import MutationEngine
 from specmut.mutator.runner import MutantExecutionResult, MutationRunner
@@ -44,7 +45,12 @@ if WEB_DIR.is_dir():
 
 
 class RunJobRequest(BaseModel):
-    spec_source: str = Field(..., description="URL or local path to openapi.json")
+    spec_source: str | None = Field(
+        default=None,
+        description=(
+            "URL or local path to openapi.json (optional; infers from target_paths if omitted)"
+        ),
+    )
     target_paths: list[str] = Field(..., min_length=1, description="Target source files/folders")
     app_import: str = Field(default="demo_app.main:app", description="ASGI target import path")
     run_cmd: str | None = Field(default=None, description="Optional custom server launch command")
@@ -181,6 +187,51 @@ def _count_test_functions(code: str) -> int:
     )
 
 
+def _prepare_job_tests(
+    record: JobRecord,
+    req: RunJobRequest,
+    settings: Settings,
+    out_test_path: Path,
+    existing_test_code: str | None,
+) -> tuple[str, str, int]:
+    if existing_test_code is not None:
+        record.stage = "Loading refined pytest suite..."
+        out_test_path.write_text(existing_test_code, encoding="utf-8")
+        record.generated_code = existing_test_code
+        title = req.spec_source or Path(req.target_paths[0]).stem
+        return title, "refined-suite", _count_test_functions(existing_test_code)
+
+    client: LLMClient
+    if req.mock_llm:
+        client = MockLLMClient(mode=req.mock_mode)
+    else:
+        client = OpenAICompatibleClient(
+            base_url=req.llm_base_url or settings.llm_base_url,
+            api_key=req.llm_api_key or settings.llm_api_key,
+            model=req.llm_model or settings.llm_model,
+            temperature=settings.llm_temperature,
+        )
+
+    generator = TestGenerator(client=client, max_retries=settings.llm_max_retries)
+    if req.spec_source:
+        record.stage = "Parsing OpenAPI specification..."
+        spec = load_openapi_spec(req.spec_source, timeout=settings.http_timeout)
+        record.stage = "Generating pytest + httpx suite..."
+        gen_result = generator.generate_to_file(spec, out_test_path)
+        record.generated_code = gen_result.code
+        return spec.title, gen_result.model_name, gen_result.test_count
+
+    record.stage = "Analyzing source files & inferring routes..."
+    bundle = analyze_source_targets(
+        [Path(p) for p in req.target_paths],
+        project_root=Path(req.project_root),
+    )
+    record.stage = "Generating code-first pytest + httpx suite..."
+    gen_result = generator.generate_from_sources_to_file(bundle, out_test_path)
+    record.generated_code = gen_result.code
+    return bundle.title, gen_result.model_name, gen_result.test_count
+
+
 def _execute_pipeline(
     job_id: str,
     req: RunJobRequest,
@@ -190,37 +241,15 @@ def _execute_pipeline(
     store = _get_store()
     record = _JOBS[job_id]
     try:
-        record.stage = "Parsing OpenAPI specification..."
-        spec = load_openapi_spec(req.spec_source, timeout=settings.http_timeout)
-
         out_test_path = settings.default_output_dir / f"test_{job_id}.py"
         out_test_path.parent.mkdir(parents=True, exist_ok=True)
-
-        if existing_test_code is not None:
-            record.stage = "Loading refined pytest suite..."
-            out_test_path.write_text(existing_test_code, encoding="utf-8")
-            record.generated_code = existing_test_code
-            model_used = "refined-suite"
-            tests_count = _count_test_functions(existing_test_code)
-        else:
-            record.stage = "Generating pytest + httpx suite..."
-            client: LLMClient
-            if req.mock_llm:
-                client = MockLLMClient(mode=req.mock_mode)
-            else:
-                client = OpenAICompatibleClient(
-                    base_url=req.llm_base_url or settings.llm_base_url,
-                    api_key=req.llm_api_key or settings.llm_api_key,
-                    model=req.llm_model or settings.llm_model,
-                    temperature=settings.llm_temperature,
-                )
-
-            gen_result = TestGenerator(
-                client=client, max_retries=settings.llm_max_retries
-            ).generate_to_file(spec, out_test_path)
-            record.generated_code = gen_result.code
-            model_used = gen_result.model_name
-            tests_count = gen_result.test_count
+        spec_title, model_used, tests_count = _prepare_job_tests(
+            record=record,
+            req=req,
+            settings=settings,
+            out_test_path=out_test_path,
+            existing_test_code=existing_test_code,
+        )
 
         record.stage = "Synthesizing mutants & running baseline..."
         engine = MutationEngine(project_root=Path(req.project_root))
@@ -248,8 +277,8 @@ def _execute_pipeline(
         summary = runner.run_campaign(mutants, on_progress=on_mutant_done)
         report = MutationReport.from_run(
             summary=summary,
-            target_app=req.app_import,
-            spec_title=spec.title,
+            target_app=req.run_cmd or req.app_import,
+            spec_title=spec_title,
             model_used=model_used,
             generated_tests_count=tests_count,
             min_score_threshold=req.min_score,
@@ -260,7 +289,7 @@ def _execute_pipeline(
         record.stage = "Completed"
         record.status = "completed"
         store.save_job(record)
-    except (OpenAPIParseError, TestGenerationError, Exception) as exc:
+    except (OpenAPIParseError, SourceAnalysisError, TestGenerationError, Exception) as exc:
         record.status = "failed"
         record.stage = "Failed"
         record.error = str(exc)

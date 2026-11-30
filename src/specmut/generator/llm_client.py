@@ -1,3 +1,4 @@
+import re
 from typing import Literal, Protocol
 
 from openai import OpenAI
@@ -325,6 +326,51 @@ def test_refined_strict_error_and_boundary_assertions(client: httpx.Client) -> N
 """
 
 
+def _build_mock_source_suite(user_prompt: str) -> str:
+    route_matches = re.findall(r"^- (GET|POST|PUT|DELETE|PATCH) (/\S*)$", user_prompt, re.MULTILINE)
+    if not route_matches:
+        route_matches = [("GET", "/")]
+
+    lines = [
+        "import os",
+        "from collections.abc import Generator",
+        "",
+        "import httpx",
+        "import pytest",
+        "",
+        'BASE_URL = os.getenv("TARGET_BASE_URL", "http://127.0.0.1:8000")',
+        "",
+        "",
+        '@pytest.fixture(scope="module")',
+        "def client() -> Generator[httpx.Client, None, None]:",
+        "    with httpx.Client(",
+        "        base_url=BASE_URL, timeout=10.0, trust_env=False, follow_redirects=False",
+        "    ) as http_client:",
+        "        yield http_client",
+        "",
+        "",
+        "@pytest.fixture(autouse=True)",
+        "def reset_state(client: httpx.Client) -> None:",
+        '    client.post("/_test/reset")',
+        "",
+    ]
+
+    for idx, (method, raw_path) in enumerate(route_matches[:12], start=1):
+        concrete_path = re.sub(r"\{[^}]+\}", "1", raw_path)
+        safe_slug = re.sub(r"[^a-zA-Z0-9]+", "_", f"{method}_{raw_path}").strip("_").lower()
+        lines.append("")
+        lines.append(f"def test_inferred_{idx}_{safe_slug}(client: httpx.Client) -> None:")
+        if method == "GET":
+            lines.append(f'    resp = client.get("{concrete_path}")')
+            lines.append("    assert resp.status_code in {200, 302, 401, 403, 404}")
+        else:
+            lines.append(f'    resp = client.request("{method}", "{concrete_path}", json={{}})')
+            lines.append("    assert resp.status_code in {200, 201, 302, 400, 401, 403, 404, 422}")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
 class MockLLMClient:
     def __init__(self, mode: Literal["full", "naive"] = "full") -> None:
         self.mode = mode
@@ -333,6 +379,8 @@ class MockLLMClient:
     def generate(self, system_prompt: str, user_prompt: str) -> str:
         if "SURVIVED MUTANTS TO KILL" in user_prompt:
             return REFINEMENT_PATCH_SUITE
+        if "SOURCE CODE TO TEST:" in user_prompt:
+            return _build_mock_source_suite(user_prompt)
         if self.mode == "naive":
             return NAIVE_HAPPY_PATH_SUITE
         return FULL_NEGATIVE_AND_BOUNDARY_SUITE

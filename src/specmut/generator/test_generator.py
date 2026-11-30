@@ -5,11 +5,14 @@ from pydantic import BaseModel
 
 from specmut.generator.llm_client import LLMClient
 from specmut.generator.prompts import (
+    SOURCE_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
     build_generation_prompt,
     build_repair_prompt,
+    build_source_generation_prompt,
 )
 from specmut.generator.sanitizer import CodeSanitizationError, sanitize_generated_code
+from specmut.generator.source_analyzer import SourceBundle
 from specmut.openapi.models import OpenAPISpec
 from specmut.openapi.parser import chunk_openapi_spec
 
@@ -31,13 +34,16 @@ class TestGenerator:
         self.client = client
         self.max_retries = max_retries
 
-    def _generate_chunk(self, spec: OpenAPISpec) -> tuple[str, int, int]:
-        prompt = build_generation_prompt(spec)
+    def _run_generation_loop(
+        self,
+        system_prompt: str,
+        initial_prompt: str,
+    ) -> tuple[str, int, int]:
+        prompt = initial_prompt
         last_error = "Unknown generation failure"
-        raw_output = ""
 
         for attempt in range(1, self.max_retries + 2):
-            raw_output = self.client.generate(SYSTEM_PROMPT, prompt)
+            raw_output = self.client.generate(system_prompt, prompt)
             try:
                 clean_code, test_count = sanitize_generated_code(raw_output)
                 return clean_code, test_count, attempt
@@ -48,6 +54,28 @@ class TestGenerator:
         raise TestGenerationError(
             f"Failed to generate valid pytest suite after {self.max_retries + 1} attempts: "
             f"{last_error}"
+        )
+
+    def _generate_chunk(self, spec: OpenAPISpec) -> tuple[str, int, int]:
+        return self._run_generation_loop(SYSTEM_PROMPT, build_generation_prompt(spec))
+
+    def generate_from_sources_to_file(
+        self,
+        source_bundle: SourceBundle,
+        output_path: Path,
+    ) -> GenerationResult:
+        clean_code, test_count, attempts = self._run_generation_loop(
+            SOURCE_SYSTEM_PROMPT,
+            build_source_generation_prompt(source_bundle.to_prompt_context()),
+        )
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(clean_code, encoding="utf-8")
+        return GenerationResult(
+            output_path=output_path,
+            model_name=self.client.model_name,
+            attempts=attempts,
+            test_count=test_count,
+            code=clean_code,
         )
 
     def generate_to_file(self, spec: OpenAPISpec, output_path: Path) -> GenerationResult:

@@ -34,6 +34,11 @@ def render_console_report(report: MutationReport, console: Console | None = None
         for bug in summary.baseline_failures:
             out.print(f"  • [cyan]{bug.test_name}[/cyan]: {bug.message}")
 
+    if not report.summary.baseline_passed and report.summary.baseline_output:
+        active_console = console or Console()
+        active_console.print("\n[bold red]Baseline Failure Details:[/bold red]")
+        active_console.print(report.summary.baseline_output.strip())
+
     metrics = Table(show_header=True, header_style="bold magenta")
     metrics.add_column("Total Mutants", justify="right")
     metrics.add_column("Killed", justify="right", style="green")
