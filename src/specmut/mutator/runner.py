@@ -19,6 +19,7 @@ from specmut.mutator.sandbox import (
 )
 from specmut.mutator.sandbox import (
     build_uvicorn_command,
+    cleanup_directory,
     find_free_port,
     run_pytest_command,
     split_command,
@@ -145,8 +146,8 @@ class MutationRunner:
         excluded_test_names: list[str] | None = None,
         collect_junit: bool = False,
     ) -> tuple[MutantStatus, str, int, list[BaselineFailure]]:
-        with tempfile.TemporaryDirectory(prefix="specmut_", ignore_cleanup_errors=True) as tmp_dir:
-            tmp_path = Path(tmp_dir)
+        tmp_path = Path(tempfile.mkdtemp(prefix="specmut_"))
+        try:
             sandbox_root = tmp_path / "workspace"
             server_log_path = tmp_path / "server.log"
             junit_path = tmp_path / "junit.xml"
@@ -201,6 +202,8 @@ class MutationRunner:
                 excluded_test_names=excluded_test_names,
                 collect_junit=collect_junit,
             )
+        finally:
+            cleanup_directory(tmp_path)
 
     def run_baseline(self) -> tuple[bool, str, list[BaselineFailure]]:
         status, output, total_cases, failures = self._run_isolated_suite(

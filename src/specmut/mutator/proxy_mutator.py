@@ -27,6 +27,7 @@ from specmut.mutator.sandbox import (
     BaselineFailure,
     MutantStatus,
     build_uvicorn_command,
+    cleanup_directory,
     find_free_port,
     run_pytest_command,
     split_command,
@@ -63,7 +64,7 @@ class _ProxyWorkerSlot:
     proxy_thread: threading.Thread
     upstream_proc: subprocess.Popen[str] | None = None
     upstream_log: TextIO | None = None
-    tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    tmp_dir: Path | None = None
 
 
 def _path_template_to_regex(path_template: str) -> str:
@@ -326,7 +327,7 @@ def _close_slot(slot: _ProxyWorkerSlot) -> None:
     if slot.upstream_log is not None:
         slot.upstream_log.close()
     if slot.tmp_dir is not None:
-        slot.tmp_dir.cleanup()
+        cleanup_directory(slot.tmp_dir)
 
 
 class ProxyMutationRunner:
@@ -360,18 +361,15 @@ class ProxyMutationRunner:
     def _create_slot(self) -> _ProxyWorkerSlot | str:
         upstream_proc: subprocess.Popen[str] | None = None
         upstream_log: TextIO | None = None
-        tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+        tmp_dir: Path | None = None
 
         if self.target_url:
             upstream_url = self.target_url
         else:
             upstream_port = find_free_port()
             upstream_url = f"http://127.0.0.1:{upstream_port}"
-            tmp_dir = tempfile.TemporaryDirectory(
-                prefix="specmut_upstream_",
-                ignore_cleanup_errors=True,
-            )
-            log_path = Path(tmp_dir.name) / "upstream.log"
+            tmp_dir = Path(tempfile.mkdtemp(prefix="specmut_upstream_"))
+            log_path = tmp_dir / "upstream.log"
             upstream_log = log_path.open("w", encoding="utf-8")
             env = os.environ.copy()
             env["PYTHONPATH"] = str(self.project_root)
@@ -389,7 +387,7 @@ class ProxyMutationRunner:
                 upstream_log.flush()
                 err_log = log_path.read_text(encoding="utf-8", errors="replace")
                 upstream_log.close()
-                tmp_dir.cleanup()
+                cleanup_directory(tmp_dir)
                 return f"Upstream server failed to start:\n{err_log}"
 
         started_proxy = _start_proxy_listener(upstream_url)
@@ -399,7 +397,7 @@ class ProxyMutationRunner:
             if upstream_log is not None:
                 upstream_log.close()
             if tmp_dir is not None:
-                tmp_dir.cleanup()
+                cleanup_directory(tmp_dir)
             return "Fault proxy failed to bind local port"
 
         proxy_server, proxy_thread, proxy_url = started_proxy
@@ -418,8 +416,9 @@ class ProxyMutationRunner:
         excluded_test_names: list[str] | None = None,
         collect_junit: bool = False,
     ) -> tuple[MutantStatus, str, int, list[BaselineFailure]]:
-        with tempfile.TemporaryDirectory(prefix="specmut_proxy_") as tmp_dir:
-            junit_path = Path(tmp_dir) / "junit.xml"
+        tmp_path = Path(tempfile.mkdtemp(prefix="specmut_proxy_"))
+        try:
+            junit_path = tmp_path / "junit.xml"
             env = os.environ.copy()
             env["TARGET_BASE_URL"] = proxy_url
             env["SPECMUT_TARGET_URL"] = proxy_url
@@ -436,6 +435,8 @@ class ProxyMutationRunner:
                 collect_junit=collect_junit,
                 use_asgi_plugin=False,
             )
+        finally:
+            cleanup_directory(tmp_path)
 
     def _evaluate_with_slot_pool(
         self,

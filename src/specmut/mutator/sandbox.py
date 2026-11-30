@@ -1,12 +1,15 @@
 import os
 import shlex
+import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import httpx
 from pydantic import BaseModel
@@ -24,6 +27,34 @@ def find_free_port() -> int:
         sock.bind(("127.0.0.1", 0))
         port: int = sock.getsockname()[1]
         return port
+
+
+def cleanup_directory(path: Path, retries: int = 5, base_delay: float = 0.08) -> None:
+    """Remove a directory tree reliably on Windows even if AV/OS briefly locks files."""
+    if not path.exists():
+        return
+
+    def _on_rm_error(
+        func: Callable[[str], Any],
+        target_path: str,
+        _exc: BaseException,
+    ) -> None:
+        try:
+            os.chmod(target_path, stat.S_IWRITE)
+            func(target_path)
+        except OSError:
+            pass
+
+    for attempt in range(retries):
+        try:
+            shutil.rmtree(path, onexc=_on_rm_error)
+            if not path.exists():
+                return
+        except OSError:
+            pass
+        time.sleep(base_delay * (attempt + 1))
+
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
