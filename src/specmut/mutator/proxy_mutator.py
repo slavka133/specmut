@@ -58,33 +58,43 @@ def _path_template_to_regex(path_template: str) -> str:
     return f"^{pattern}$"
 
 
+def _routes_from_endpoints(endpoints: Any) -> list[tuple[str, str]]:
+    if not isinstance(endpoints, list):
+        return []
+    routes: list[tuple[str, str]] = []
+    for ep in endpoints:
+        if isinstance(ep, dict):
+            method = str(ep.get("method", "")).upper()
+            path = str(ep.get("path", ""))
+            if method and path:
+                routes.append((method, path))
+    return routes
+
+
+def _routes_from_paths(paths: Any) -> list[tuple[str, str]]:
+    if not isinstance(paths, dict):
+        return []
+    allowed = {"GET", "POST", "PUT", "PATCH", "DELETE"}
+    routes: list[tuple[str, str]] = []
+    for path, methods in paths.items():
+        if not isinstance(methods, dict):
+            continue
+        for method in methods:
+            m_up = str(method).upper()
+            if m_up in allowed:
+                routes.append((m_up, str(path)))
+    return routes
+
+
 def _extract_routes(spec: OpenAPISpec) -> list[tuple[str, str]]:
     dumped = spec.model_dump()
-    routes: list[tuple[str, str]] = []
-
-    endpoints = dumped.get("endpoints")
-    if isinstance(endpoints, list):
-        for ep in endpoints:
-            if isinstance(ep, dict):
-                method = str(ep.get("method", "")).upper()
-                path = str(ep.get("path", ""))
-                if method and path:
-                    routes.append((method, path))
-
-    if not routes and isinstance(dumped.get("paths"), dict):
-        for path, methods in dumped["paths"].items():
-            if isinstance(methods, dict):
-                for method in methods:
-                    m_up = str(method).upper()
-                    if m_up in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
-                        routes.append((m_up, str(path)))
-
+    routes = _routes_from_endpoints(dumped.get("endpoints")) or _routes_from_paths(
+        dumped.get("paths")
+    )
     seen: set[tuple[str, str]] = set()
     unique: list[tuple[str, str]] = []
     for method, path in routes:
-        if any(path.startswith(prefix) for prefix in EXCLUDED_PROXY_PREFIXES):
-            continue
-        if path == "/health":
+        if path == "/health" or any(path.startswith(prefix) for prefix in EXCLUDED_PROXY_PREFIXES):
             continue
         pair = (method, path)
         if pair not in seen:

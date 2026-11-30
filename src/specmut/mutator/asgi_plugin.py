@@ -1,7 +1,9 @@
 import asyncio
 import importlib
 import os
+import sys
 import threading
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -49,9 +51,20 @@ _ORIG_CLIENT_INIT = httpx.Client.__init__
 
 
 def _load_asgi_app(import_path: str) -> Any:
+    sandbox_dir = str(Path.cwd().resolve())
+    if sandbox_dir in sys.path:
+        sys.path.remove(sandbox_dir)
+    sys.path.insert(0, sandbox_dir)
+
     module_name, _, attr_name = import_path.partition(":")
     if not module_name or not attr_name:
         raise ValueError(f"Invalid ASGI import path: {import_path}")
+
+    top_pkg = module_name.split(".", 1)[0]
+    for mod_key in list(sys.modules):
+        if mod_key == top_pkg or mod_key.startswith(f"{top_pkg}."):
+            del sys.modules[mod_key]
+
     module = importlib.import_module(module_name)
     app = getattr(module, attr_name)
     for part in attr_name.split(".")[1:]:

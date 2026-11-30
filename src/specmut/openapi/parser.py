@@ -174,6 +174,92 @@ def _extract_json_schema_fields(content_block: Any) -> list[SchemaField]:
     return [root_field]
 
 
+def _extract_base_url(resolved: dict[str, Any]) -> str | None:
+    servers = resolved.get("servers")
+    if isinstance(servers, list) and servers and isinstance(servers[0], dict):
+        url_val = servers[0].get("url")
+        if isinstance(url_val, str) and url_val.startswith(("http://", "https://")):
+            return url_val.rstrip("/")
+    return None
+
+
+def _parse_parameters(raw_params: list[Any]) -> list[ParameterSpec]:
+    parsed_params: list[ParameterSpec] = []
+    for raw_param in raw_params:
+        if not isinstance(raw_param, dict):
+            continue
+        loc = str(raw_param.get("in", "query"))
+        if loc not in {"path", "query", "header", "cookie"}:
+            continue
+        param_name = str(raw_param.get("name", ""))
+        param_req = bool(raw_param.get("required", False))
+        raw_param_schema = raw_param.get("schema")
+        param_schema: dict[str, Any] = (
+            raw_param_schema if isinstance(raw_param_schema, dict) else {"type": "string"}
+        )
+        parsed_params.append(
+            ParameterSpec(
+                name=param_name,
+                location=cast(ParamLocation, loc),
+                required=param_req,
+                schema_info=_parse_schema_field(param_name, param_schema, param_req),
+            )
+        )
+    return parsed_params
+
+
+def _parse_responses(raw_responses: Any) -> list[ResponseSpec]:
+    if not isinstance(raw_responses, dict):
+        return []
+    parsed: list[ResponseSpec] = []
+    for status_str, resp_obj in raw_responses.items():
+        if not str(status_str).isdigit() or not isinstance(resp_obj, dict):
+            continue
+        parsed.append(
+            ResponseSpec(
+                status_code=int(status_str),
+                description=str(resp_obj.get("description", "")),
+                fields=_extract_json_schema_fields(resp_obj.get("content")),
+            )
+        )
+    return sorted(parsed, key=lambda r: r.status_code)
+
+
+def _parse_endpoint(
+    method_lower: str,
+    path_str: str,
+    shared_params: list[Any],
+    operation: dict[str, Any],
+) -> EndpointSpec:
+    raw_op = operation.get("parameters")
+    op_params: list[Any] = raw_op if isinstance(raw_op, list) else []
+    parsed_params = _parse_parameters([*shared_params, *op_params])
+
+    req_body = operation.get("requestBody")
+    req_required = False
+    req_fields: list[SchemaField] = []
+    if isinstance(req_body, dict):
+        req_required = bool(req_body.get("required", False))
+        req_fields = _extract_json_schema_fields(req_body.get("content"))
+
+    tags_raw = operation.get("tags")
+    tags = [str(t) for t in tags_raw] if isinstance(tags_raw, list) else []
+    op_id = operation.get("operationId")
+    summary = operation.get("summary")
+
+    return EndpointSpec(
+        method=method_lower.upper(),
+        path=path_str,
+        operation_id=str(op_id) if isinstance(op_id, str) else None,
+        summary=str(summary) if isinstance(summary, str) else None,
+        tags=tags,
+        parameters=parsed_params,
+        request_body_required=req_required,
+        request_fields=req_fields,
+        responses=_parse_responses(operation.get("responses")),
+    )
+
+
 def parse_openapi_dict(raw_spec: dict[str, Any]) -> OpenAPISpec:
     resolved = _resolve_ref(raw_spec, raw_spec)
     if not isinstance(resolved, dict):
@@ -181,16 +267,6 @@ def parse_openapi_dict(raw_spec: dict[str, Any]) -> OpenAPISpec:
 
     raw_info = resolved.get("info")
     info: dict[str, Any] = raw_info if isinstance(raw_info, dict) else {}
-    title = str(info.get("title", "Untitled API"))
-    version = str(info.get("version", "0.0.0"))
-
-    base_url: str | None = None
-    servers = resolved.get("servers")
-    if isinstance(servers, list) and servers and isinstance(servers[0], dict):
-        url_val = servers[0].get("url")
-        if isinstance(url_val, str) and url_val.startswith(("http://", "https://")):
-            base_url = url_val.rstrip("/")
-
     paths = resolved.get("paths")
     if not isinstance(paths, dict):
         raise OpenAPIParseError("OpenAPI document has no valid 'paths' object")
@@ -199,89 +275,19 @@ def parse_openapi_dict(raw_spec: dict[str, Any]) -> OpenAPISpec:
     for path_str, path_item in paths.items():
         if not isinstance(path_item, dict):
             continue
-
         raw_shared = path_item.get("parameters")
         shared_params: list[Any] = raw_shared if isinstance(raw_shared, list) else []
-
         for method, operation in path_item.items():
             method_lower = str(method).lower()
-            if method_lower not in HTTP_METHODS or not isinstance(operation, dict):
-                continue
-
-            raw_op = operation.get("parameters")
-            op_params: list[Any] = raw_op if isinstance(raw_op, list) else []
-            parsed_params: list[ParameterSpec] = []
-            for raw_param in [*shared_params, *op_params]:
-                if not isinstance(raw_param, dict):
-                    continue
-                loc = str(raw_param.get("in", "query"))
-                if loc not in {"path", "query", "header", "cookie"}:
-                    continue
-                param_name = str(raw_param.get("name", ""))
-                param_req = bool(raw_param.get("required", False))
-                raw_param_schema = raw_param.get("schema")
-                param_schema: dict[str, Any] = (
-                    raw_param_schema if isinstance(raw_param_schema, dict) else {"type": "string"}
+            if method_lower in HTTP_METHODS and isinstance(operation, dict):
+                endpoints.append(
+                    _parse_endpoint(method_lower, str(path_str), shared_params, operation)
                 )
-                parsed_params.append(
-                    ParameterSpec(
-                        name=param_name,
-                        location=cast(ParamLocation, loc),
-                        required=param_req,
-                        schema_info=_parse_schema_field(param_name, param_schema, param_req),
-                    )
-                )
-
-            req_body = operation.get("requestBody")
-            req_required = False
-            req_fields: list[SchemaField] = []
-            if isinstance(req_body, dict):
-                req_required = bool(req_body.get("required", False))
-                req_fields = _extract_json_schema_fields(req_body.get("content"))
-
-            raw_responses = operation.get("responses")
-            parsed_responses: list[ResponseSpec] = []
-            if isinstance(raw_responses, dict):
-                for status_str, resp_obj in raw_responses.items():
-                    if not str(status_str).isdigit() or not isinstance(resp_obj, dict):
-                        continue
-                    parsed_responses.append(
-                        ResponseSpec(
-                            status_code=int(status_str),
-                            description=str(resp_obj.get("description", "")),
-                            fields=_extract_json_schema_fields(resp_obj.get("content")),
-                        )
-                    )
-
-            tags_raw = operation.get("tags")
-            tags = [str(t) for t in tags_raw] if isinstance(tags_raw, list) else []
-
-            endpoints.append(
-                EndpointSpec(
-                    method=method_lower.upper(),
-                    path=str(path_str),
-                    operation_id=(
-                        str(operation["operationId"])
-                        if isinstance(operation.get("operationId"), str)
-                        else None
-                    ),
-                    summary=(
-                        str(operation["summary"])
-                        if isinstance(operation.get("summary"), str)
-                        else None
-                    ),
-                    tags=tags,
-                    parameters=parsed_params,
-                    request_body_required=req_required,
-                    request_fields=req_fields,
-                    responses=sorted(parsed_responses, key=lambda r: r.status_code),
-                )
-            )
 
     return OpenAPISpec(
-        title=title,
-        version=version,
-        base_url=base_url,
+        title=str(info.get("title", "Untitled API")),
+        version=str(info.get("version", "0.0.0")),
+        base_url=_extract_base_url(resolved),
         endpoints=endpoints,
     )
 
