@@ -156,7 +156,7 @@ def mutate_cmd(
 
     report = MutationReport.from_run(
         summary=summary,
-        target_app=app_import,
+        target_app=run_cmd or app_import,
         min_score_threshold=min_score,
     )
     render_console_report(report, console=console)
@@ -275,7 +275,7 @@ def run_pipeline_cmd(
 
     report = MutationReport.from_run(
         summary=summary,
-        target_app=app_import,
+        target_app=run_cmd or app_import,
         spec_title=parsed_spec.title,
         model_used=gen_res.model_name,
         generated_tests_count=gen_res.test_count,

@@ -16,7 +16,7 @@ from typing import Any, Literal, TextIO
 
 import httpx
 import uvicorn
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -55,6 +55,7 @@ class ProxyMutantSpec(BaseModel):
     operator: ProxyFaultOperator
     description: str
     diff: str
+    target_fields: list[str] = Field(default_factory=list)
 
 
 @dataclass
@@ -118,11 +119,27 @@ def _extract_routes(spec: OpenAPISpec) -> list[tuple[str, str]]:
     return unique
 
 
+def _extract_response_target_fields(spec: OpenAPISpec) -> dict[tuple[str, str], list[str]]:
+    field_map: dict[tuple[str, str], list[str]] = {}
+    for ep in spec.endpoints:
+        ordered: list[str] = []
+        for resp in ep.responses:
+            if 200 <= resp.status_code < 300:
+                req = [f.name for f in resp.fields if f.required and f.name != "body"]
+                opt = [f.name for f in resp.fields if not f.required and f.name != "body"]
+                for name in [*req, *opt]:
+                    if name not in ordered:
+                        ordered.append(name)
+        field_map[(ep.method.upper(), ep.path)] = ordered
+    return field_map
+
+
 class ProxyMutationEngine:
     """Synthesizes language-agnostic HTTP response fault mutants from an OpenAPI spec."""
 
     def generate_mutants(self, spec: OpenAPISpec) -> list[ProxyMutantSpec]:
         routes = _extract_routes(spec)
+        target_fields_map = _extract_response_target_fields(spec)
         mutants: list[ProxyMutantSpec] = []
         counter = 1
 
@@ -139,12 +156,12 @@ class ProxyMutationEngine:
             ),
             (
                 "proxy_strip_field",
-                "Remove a top-level field from JSON response payload",
+                "Remove a primary field from JSON response payload",
                 '- {"id": "...", "status": "...", ...}\n+ {"status": "..."}  # omitted key',
             ),
             (
                 "proxy_corrupt_type",
-                "Corrupt JSON field value types to null",
+                "Corrupt primary JSON field value type to null",
                 '- {"field": <value>}\n+ {"field": null}',
             ),
             (
@@ -156,6 +173,7 @@ class ProxyMutationEngine:
 
         for method, path in routes:
             regex = _path_template_to_regex(path)
+            target_fields = target_fields_map.get((method, path), [])
             for operator, desc, diff_snippet in fault_templates:
                 mutant_id = f"NET-{counter:03d}"
                 counter += 1
@@ -171,10 +189,35 @@ class ProxyMutationEngine:
                         operator=operator,
                         description=f"[{method} {path}] {desc}",
                         diff=full_diff,
+                        target_fields=target_fields,
                     )
                 )
 
         return mutants
+
+
+def _mutate_json_payload(
+    parsed: Any,
+    operator: ProxyFaultOperator,
+    target_fields: list[str] | None = None,
+) -> bytes | None:
+    if isinstance(parsed, dict) and parsed:
+        keys = list(parsed.keys())
+        target_key = next((f for f in (target_fields or []) if f in parsed), keys[0])
+        if operator == "proxy_strip_field":
+            del parsed[target_key]
+        elif operator == "proxy_corrupt_type":
+            parsed[target_key] = None
+        return json.dumps(parsed).encode("utf-8")
+
+    if (
+        isinstance(parsed, list)
+        and parsed
+        and operator in {"proxy_strip_field", "proxy_empty_body"}
+    ):
+        return b"[]"
+
+    return None
 
 
 def _mutate_http_response(
@@ -182,6 +225,7 @@ def _mutate_http_response(
     body: bytes,
     headers: dict[str, str],
     operator: ProxyFaultOperator,
+    target_fields: list[str] | None = None,
 ) -> tuple[int, bytes, dict[str, str]]:
     clean_headers = {
         k: v
@@ -207,23 +251,10 @@ def _mutate_http_response(
     except (UnicodeDecodeError, json.JSONDecodeError):
         return status_code, body, clean_headers
 
-    if isinstance(parsed, dict) and parsed:
-        keys = list(parsed.keys())
-        target_key = keys[-1]
-        if operator == "proxy_strip_field":
-            del parsed[target_key]
-        elif operator == "proxy_corrupt_type":
-            parsed[target_key] = None
+    mutated_bytes = _mutate_json_payload(parsed, operator, target_fields=target_fields)
+    if mutated_bytes is not None:
         clean_headers["content-type"] = "application/json"
-        return status_code, json.dumps(parsed).encode("utf-8"), clean_headers
-
-    if (
-        isinstance(parsed, list)
-        and parsed
-        and operator in {"proxy_strip_field", "proxy_empty_body"}
-    ):
-        clean_headers["content-type"] = "application/json"
-        return status_code, b"[]", clean_headers
+        return status_code, mutated_bytes, clean_headers
 
     return status_code, body, clean_headers
 
@@ -274,11 +305,14 @@ def _create_proxy_asgi_app(upstream_base_url: str) -> Starlette:
             and request.method.upper() == active.get("method")
             and re.match(str(active.get("path_regex", "")), request.url.path)
         ):
+            raw_fields = active.get("target_fields")
+            target_fields = [str(f) for f in raw_fields] if isinstance(raw_fields, list) else None
             status_code, resp_body, resp_headers = _mutate_http_response(
                 status_code=status_code,
                 body=resp_body,
                 headers=resp_headers,
                 operator=active["operator"],
+                target_fields=target_fields,
             )
 
         return Response(content=resp_body, status_code=status_code, headers=resp_headers)
@@ -337,7 +371,7 @@ class ProxyMutationRunner:
         self,
         test_file: Path,
         target_url: str | None = None,
-        project_root: Path = Path("."),
+        project_root: Path | None = None,
         app_import: str = "demo_app.main:app",
         run_cmd: str | None = None,
         health_path: str = "/health",
@@ -346,7 +380,7 @@ class ProxyMutationRunner:
     ) -> None:
         self.test_file = test_file.resolve()
         self.target_url = target_url.rstrip("/") if target_url else None
-        self.project_root = project_root.resolve()
+        self.project_root = (project_root if project_root is not None else Path(".")).resolve()
         self.app_import = app_import
         self.run_cmd = run_cmd
         self.health_path = health_path

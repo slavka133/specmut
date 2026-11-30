@@ -245,3 +245,65 @@ def test_cli_commands_end_to_end(tmp_path: Path) -> None:
         ],
     )
     assert ref_res.exit_code == 0
+
+
+def test_polyglot_bootstrap_filter_and_schema_aware_proxy() -> None:
+    from specmut.mutator.polyglot import discover_polyglot_sites
+    from specmut.mutator.proxy_mutator import ProxyMutationEngine, _mutate_http_response
+    from specmut.openapi.parser import parse_openapi_dict
+
+    js_code = (
+        b'const port = Number(process.argv[process.argv.indexOf("--port") + 1]);\n'
+        b"function isEligible(total) {\n"
+        b"  return total >= 100;\n"
+        b"}\n"
+    )
+    sites = discover_polyglot_sites(js_code, ".js")
+    assert len(sites) == 1
+    assert sites[0].lineno == 3
+
+    spec = parse_openapi_dict(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Test", "version": "1.0.0"},
+            "paths": {
+                "/orders": {
+                    "post": {
+                        "responses": {
+                            "201": {
+                                "description": "Created",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "required": ["order_id"],
+                                            "properties": {
+                                                "debug_note": {"type": "string"},
+                                                "order_id": {"type": "integer"},
+                                                "extra_meta": {"type": "string"},
+                                            },
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    )
+    mutants = ProxyMutationEngine().generate_mutants(spec)
+    strip_mutant = next(m for m in mutants if m.operator == "proxy_strip_field")
+    assert strip_mutant.target_fields == ["order_id", "debug_note", "extra_meta"]
+
+    _, mutated_body, _ = _mutate_http_response(
+        status_code=201,
+        body=b'{"debug_note": "ok", "order_id": 42, "extra_meta": "tail"}',
+        headers={"content-type": "application/json"},
+        operator="proxy_strip_field",
+        target_fields=strip_mutant.target_fields,
+    )
+    parsed = json.loads(mutated_body.decode("utf-8"))
+    assert "order_id" not in parsed
+    assert parsed["debug_note"] == "ok"
+    assert parsed["extra_meta"] == "tail"
